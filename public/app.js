@@ -922,23 +922,16 @@ const metres = (value) => Number(value).toLocaleString('fr-FR', { maximumFractio
 const amenityLabels = {
   balcony: 'Balcon', terrace: 'Terrasse', fiber: 'Fibre optique', dishwasher: 'Lave-vaisselle',
   fridge: 'Réfrigérateur', oven: 'Four', hob: 'Plaques de cuisson', airConditioning: 'Climatisation',
-  cellar: 'Cave', quiet: 'Environnement calme',
+  cellar: 'Cave', quiet: 'Environnement calme', privateGarden: 'Jardin privatif', bikeStorage: 'Local à vélos',
 };
-function selectedTowns(text) {
-  const towns = new Map();
-  for (const part of text.split(/[,;\n]/)) {
-    const name = part.trim();
-    if (name && !towns.has(normalize(name))) towns.set(normalize(name), name);
-  }
-  return [...towns.values()];
-}
 function draftSettings() {
   const s = ui.data.settings;
   if (!ui.settingsDraft) {
     ui.settingsDraft = {
       budgetTarget: String(s.budgetTarget ?? ''), budgetMax: String(s.budgetMax ?? ''),
-      towns: list(s.communes).join(', '),
+      geography: window.RadarCommunes.draft(s),
       criteria: {
+        propertyType: 'any', minRooms: null, maxRooms: null,
         minBedrooms: 2, minArea: null, groundFloor: 'exclude', furnishing: 'any', parking: 'any',
         maxDpe: null, elevatorFromFloor: null, minGarageLength: null, minGarageWidth: null,
         minGarageDoorWidth: null, longTerm: true, ...s.criteria,
@@ -999,14 +992,14 @@ function settings() {
   return header('Paramètres de recherche', 'Mon profil', 'Choisissez les communes à explorer et les critères de classement de vos annonces.') +
     networkHelp(latestRuns()[0]) +
     '<form id="settings-form" class="panel"><div class="form-section first-section"><h2>Communes suivies</h2>' +
-    '<label class="form-field"><span>Une commune par ligne ou séparée par une virgule</span>' +
-    '<textarea id="towns" name="towns" rows="2" placeholder="Par exemple : Rennes, Cesson-Sévigné" required>' +
-    safe(d.towns) + '</textarea></label><p class="hint"><span id="town-count">' + selectedTowns(d.towns).length +
-    '</span> commune(s) sélectionnée(s). La couverture dépend des annonces accessibles dans chaque commune.</p></div>' +
+    '<div id="geo-picker"></div></div>' +
     '<div class="form-section"><h2>Budget mensuel</h2><p class="desc">Indiquez les montants charges comprises, stationnement inclus.</p>' +
     '<div class="form-grid">' + numberField('budgetTarget', 'Budget cible (€)', d.budgetTarget, 1, 'max="20000" required') +
     numberField('budgetMax', 'Plafond exploratoire (€)', d.budgetMax, 1, 'max="20000" required') + '</div></div>' +
     '<div class="form-section"><h2>Caractéristiques du logement</h2><div class="form-grid profile-grid">' +
+    select('propertyType', 'Type de bien', [['any', 'Indifférent'], ['apartment', 'Appartement'], ['house', 'Maison']]) +
+    numberField('minRooms', 'Pièces principales minimum', c.minRooms, 1, 'data-criterion="minRooms" max="100" placeholder="Sans minimum"') +
+    numberField('maxRooms', 'Pièces principales maximum', c.maxRooms, 1, 'data-criterion="maxRooms" max="100" placeholder="Sans maximum"') +
     numberField('minBedrooms', 'Nombre minimal de chambres', c.minBedrooms, 0, 'data-criterion="minBedrooms" required') +
     numberField('minArea', 'Surface minimale (m²)', c.minArea, 1, 'data-criterion="minArea" placeholder="Indifférente"') +
     select('groundFloor', 'Rez-de-chaussée', [['allow', 'Accepté'], ['preferAbove', 'Étage supérieur préféré'], ['exclude', 'Exclu']]) +
@@ -1049,10 +1042,10 @@ async function saveSettings() {
     $('#budgetMax').focus();
     return;
   }
-  const towns = selectedTowns(d.towns);
-  if (!towns.length || towns.length > 250) {
-    feedback.textContent = 'Indiquez entre 1 et 250 communes.';
-    $('#towns').focus();
+  const geoError = window.RadarCommunes.validation(d.geography);
+  if (geoError) {
+    feedback.textContent = geoError;
+    $('#commune-query').focus();
     return;
   }
   ui.pendingSettings = true;
@@ -1063,7 +1056,9 @@ async function saveSettings() {
     await api('/api/settings', 'PUT', {
       budgetTarget: target,
       budgetMax: max,
-      communes: towns,
+      ...(!Array.isArray(ui.data.settings.geoAreas) && d.geography.areas.every(area => !area.code)
+        ? {communes: d.geography.areas.map(area => area.name)}
+        : {geoAreas: window.RadarCommunes.payload(d.geography)}),
       criteria: d.criteria,
     });
     ui.settingsDraft = null;
@@ -1136,6 +1131,8 @@ function showDetail(id) {
       'Surface',
       numeric(r.area) ? Number(r.area).toLocaleString('fr-FR') + ' m²' : 'Non renseignée',
     ],
+    ['Type de bien', ({ apartment: 'Appartement', house: 'Maison' })[r.propertyType] || 'Non renseigné'],
+    ['Pièces principales', numeric(r.rooms) ? String(r.rooms) : 'Non renseignées'],
     ['Chambres', numeric(r.bedrooms) ? String(r.bedrooms) : 'Non renseignées'],
     [
       'Étage',
@@ -1279,6 +1276,9 @@ function exportCsv() {
     'Référence',
     'Titre',
     'Commune',
+    'Type de bien',
+    'Pièces principales',
+    'Chambres',
     'Prix affiché (€)',
     'Base du prix',
     'Total budgétaire CC (€)',
@@ -1304,6 +1304,9 @@ function exportCsv() {
       r.id,
       r.title,
       r.city,
+      ({apartment: 'Appartement', house: 'Maison'})[r.propertyType] || '',
+      r.rooms ?? '',
+      r.bedrooms ?? '',
       r.listedPrice ?? r.price ?? '',
       priceBasisText(r),
       knownBudgetTotal(r) ? r.price : '',
@@ -1352,6 +1355,7 @@ function render() {
   const route = currentPage();
   document.title = pages[route][0] + ' · Radar logement';
   view.innerHTML = { veille: dashboard, dossier: baseline, journal, reglages: settings }[route]();
+  if (route === 'reglages') window.RadarCommunes.mount($('#geo-picker'), draftSettings().geography, api, markDirty, safe);
   paintResults();
   if (focusedId && focused?.closest('main') && !focused.isConnected) {
     const next = document.getElementById(focusedId);
@@ -1371,10 +1375,8 @@ function setFilter(control) {
 function markDirty() {
   const d = draftSettings();
   d.dirty = true;
-  const feedback = $('#settings-feedback'),
-    count = $('#town-count');
+  const feedback = $('#settings-feedback');
   if (feedback) feedback.textContent = 'Modifications en attente.';
-  if (count) count.textContent = selectedTowns(d.towns).length;
 }
 document.addEventListener('input', (event) => {
   const t = event.target;
@@ -1383,7 +1385,7 @@ document.addEventListener('input', (event) => {
     draftSettings().criteria[t.dataset.criterion] = t.value === '' ? null : Number(t.value);
     markDirty();
   }
-  if (t.matches('#budgetTarget,#budgetMax,#towns')) {
+  if (t.matches('#budgetTarget,#budgetMax')) {
     draftSettings()[t.id] = t.value;
     markDirty();
   }

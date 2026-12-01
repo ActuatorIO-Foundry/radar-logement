@@ -97,9 +97,11 @@
 
   const fields = [
     ['Commune', row => row.city || unknown],
+    ['Type de bien', row => ({apartment: 'Appartement', house: 'Maison'})[row.propertyType] || unknown],
     ['Loyer affiché', advertisedRent],
     ['Total mensuel pour le profil', budget],
     ['Surface', row => Number.isFinite(row.area) ? number.format(row.area) + ' m²' : unknown],
+    ['Pièces principales', row => Number.isFinite(row.rooms) ? String(row.rooms) : unknown],
     ['Chambres', row => Number.isFinite(row.bedrooms) ? String(row.bedrooms) : unknown],
     ['Étage', level],
     ['Ascenseur', row => row.elevator === true ? 'Oui' : row.elevator === false ? 'Non' : unknown],

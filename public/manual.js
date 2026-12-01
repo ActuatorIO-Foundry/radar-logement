@@ -19,6 +19,9 @@
             <option value="unknown">À confirmer</option><option value="CC">Charges comprises</option>
             <option value="HC">Hors charges</option></select></label>
           <label class="form-field"><span>Surface habitable (m²)</span><input name="area" type="number" step="0.01" min="0.01"></label>
+          <label class="form-field"><span>Type de bien</span><select name="propertyType">
+            <option value="unknown">À confirmer</option><option value="apartment">Appartement</option><option value="house">Maison</option></select></label>
+          <label class="form-field"><span>Pièces principales (séjour compris)</span><input name="rooms" type="number" step="1" min="1" max="100"></label>
           <label class="form-field"><span>Chambres distinctes</span><input name="bedrooms" type="number" step="1" min="0"></label>
           <label class="form-field"><span>Étage (0 pour le RDC)</span><input name="floor" type="number" step="1"></label>
           <label class="form-field"><span>Stationnement</span><select name="garage">
@@ -49,6 +52,10 @@
             <option value="unknown">À confirmer</option><option value="unfurnished">Location vide</option>
             <option value="furnished">Location meublée</option></select></label>
           <label class="form-field"><span>Ascenseur</span><select name="elevator">
+            <option value="">À confirmer</option><option value="yes">Oui</option><option value="no">Non</option></select></label>
+          <label class="form-field"><span>Jardin privatif</span><select name="privateGarden" data-equipment>
+            <option value="">À confirmer</option><option value="yes">Oui</option><option value="no">Non</option></select></label>
+          <label class="form-field"><span>Local à vélos</span><select name="bikeStorage" data-equipment>
             <option value="">À confirmer</option><option value="yes">Oui</option><option value="no">Non</option></select></label>
           <label class="form-field"><span>Classe DPE</span><select name="dpe">
             <option value="unknown">À confirmer</option>
@@ -88,6 +95,12 @@
     }
     if (!payload.elevator) delete payload.elevator;
     else payload.elevator = payload.elevator === 'yes';
+    const amenities = {};
+    for (const { name } of form.querySelectorAll('[data-equipment]')) {
+      if (payload[name]) amenities[name] = payload[name] === 'yes';
+      delete payload[name];
+    }
+    if (Object.keys(amenities).length) payload.amenities = amenities;
 
     submit.disabled = true;
     error.textContent = '';
