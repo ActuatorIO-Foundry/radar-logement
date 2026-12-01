@@ -10,8 +10,11 @@ from . import pipeline
 from .sources import city_name
 from .store import encode, now
 
+GARAGE_MEASURES = {"garageLength": "la longueur intérieure du garage",
+                  "garageWidth": "la largeur intérieure du garage",
+                  "garageDoorWidth": "la largeur utile de la porte du garage"}
 FIELDS = {"title", "city", "url", "price", "priceBasis", "area", "bedrooms", "floor",
-          "garage", "lease", "text", "dpe", "furnishing", "elevator"}
+          "garage", "lease", "text", "dpe", "furnishing", "elevator", *GARAGE_MEASURES}
 
 
 def _text(payload, key, label, maximum, required=False):
@@ -50,12 +53,13 @@ def _public_link(payload):
     return url, host
 
 
-def _number(payload, key, label, *, integer=False, minimum=None):
+def _number(payload, key, label, *, integer=False, minimum=None, maximum=None):
     value = payload.get(key)
     if value is None:
         return None
     if (type(value) not in (int, float) or abs(value) > 10**15 or not math.isfinite(value) or
-            (integer and value != int(value)) or (minimum is not None and value < minimum)):
+            (integer and value != int(value)) or (minimum is not None and value < minimum)
+            or (maximum is not None and value > maximum)):
         raise ValueError(f"Vérifie la valeur indiquée pour {label}.")
     return int(value) if integer else value
 
@@ -100,6 +104,8 @@ def _listing(payload):
         "seasonal": lease == "seasonal" if lease else None,
         "dpe": _choice(payload, "dpe", tuple("ABCDEFG")), "elevator": elevator, "furnishing": furnishing,
     }
+    for key, label in GARAGE_MEASURES.items():
+        row[key] = _number(payload, key, label, minimum=0.1, maximum=30)
     row.update(pipeline.fresh_facts({**row, "text": text}))
     return row
 

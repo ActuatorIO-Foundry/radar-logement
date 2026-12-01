@@ -24,11 +24,12 @@ Sous macOS, **Radar.command** ouvre aussi l’application par double-clic. Sous 
 | Votre choix | Paramètres disponibles |
 |---|---|
 | Budget et surface | Budget cible mensuel, plafond exploratoire, surface minimale, nombre minimal de chambres |
-| Logement | Rez-de-chaussée accepté, étage préféré ou obligatoire, meublé ou vide, location longue durée |
+| Logement | Rez-de-chaussée accepté, étage préféré ou obligatoire, meublé ou vide exigé, vide préféré, location longue durée |
 | Accès et confort | Type de stationnement exigé, ascenseur à partir d’un étage choisi, classe DPE maximale |
+| Garage | Longueur intérieure, largeur intérieure et largeur de passage de la porte, avec un seuil réglable pour chaque mesure |
 | Préférences | Balcon, terrasse, fibre, lave-vaisselle, réfrigérateur, four, plaques, climatisation, cave, calme déclaré |
 
-La notation explique l’adéquation aux critères. La confiance dépend des informations dont dispose la fiche. Une cuisine « aménagée » ne suffit pas pour compter un lave-vaisselle, et une place collective ne garantit pas un box privatif.
+La notation explique l’adéquation aux critères. Modifier le profil reclasse aussi les fiches déjà enregistrées. Une cuisine « aménagée » ne suffit pas pour compter un lave-vaisselle. Si vous exigez des dimensions de garage, chaque mesure manquante apparaît comme une question à poser. La pente, le débattement de la portière et l’espace de manœuvre se vérifient en visite.
 
 ## Sources et couverture
 

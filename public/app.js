@@ -878,6 +878,12 @@ function journal() {
     '</section>'
   );
 }
+const garageDimensions = [
+  { minimum: 'minGarageLength', field: 'garageLength', label: 'Longueur intérieure' },
+  { minimum: 'minGarageWidth', field: 'garageWidth', label: 'Largeur intérieure' },
+  { minimum: 'minGarageDoorWidth', field: 'garageDoorWidth', label: 'Passage libre de la porte' },
+];
+const metres = (value) => Number(value).toLocaleString('fr-FR', { maximumFractionDigits: 2 }) + ' m';
 const amenityLabels = {
   balcony: 'Balcon', terrace: 'Terrasse', fiber: 'Fibre optique', dishwasher: 'Lave-vaisselle',
   fridge: 'Réfrigérateur', oven: 'Four', hob: 'Plaques de cuisson', airConditioning: 'Climatisation',
@@ -899,7 +905,8 @@ function draftSettings() {
       towns: list(s.communes).join(', '),
       criteria: {
         minBedrooms: 2, minArea: null, groundFloor: 'exclude', furnishing: 'any', parking: 'any',
-        maxDpe: null, elevatorFromFloor: null, longTerm: true, ...s.criteria,
+        maxDpe: null, elevatorFromFloor: null, minGarageLength: null, minGarageWidth: null,
+        minGarageDoorWidth: null, longTerm: true, ...s.criteria,
         amenities: [...list(s.criteria?.amenities)],
       },
       dirty: false,
@@ -948,9 +955,9 @@ function integrations() {
 }
 function settings() {
   const d = draftSettings(), c = d.criteria;
-  const numberField = (id, label, value, min, attrs = '') =>
+  const numberField = (id, label, value, min, attrs = '', step = 1) =>
     '<label class="form-field"><span>' + label + '</span><input id="' + id + '" name="' + id +
-    '" type="number" step="1" min="' + min + '" value="' + safe(value) + '" ' + attrs + '></label>';
+    '" type="number" step="' + step + '" min="' + min + '" value="' + safe(value) + '" ' + attrs + '></label>';
   const select = (id, label, choices) =>
     '<label class="form-field"><span>' + label + '</span><select id="' + id + '" data-criterion="' + id +
     '">' + options(choices, c[id] ?? '') + '</select></label>';
@@ -967,12 +974,17 @@ function settings() {
     numberField('minBedrooms', 'Nombre minimal de chambres', c.minBedrooms, 0, 'data-criterion="minBedrooms" required') +
     numberField('minArea', 'Surface minimale (m²)', c.minArea, 1, 'data-criterion="minArea" placeholder="Indifférente"') +
     select('groundFloor', 'Rez-de-chaussée', [['allow', 'Accepté'], ['preferAbove', 'Étage supérieur préféré'], ['exclude', 'Exclu']]) +
-    select('furnishing', 'Ameublement', [['any', 'Indifférent'], ['unfurnished', 'Non meublé'], ['furnished', 'Meublé']]) +
+    select('furnishing', 'Ameublement', [['any', 'Indifférent'], ['preferUnfurnished', 'Non meublé de préférence'], ['unfurnished', 'Non meublé exigé'], ['furnished', 'Meublé exigé']]) +
     select('parking', 'Stationnement minimal', [['any', 'Indifférent'], ['space', 'Place de stationnement'], ['garage', 'Garage'], ['closed', 'Box fermé']]) +
     select('maxDpe', 'Pire classe DPE acceptée', [['', 'Indifférente'], ...Array.from('ABCDEFG', grade => [grade, grade])]) +
     numberField('elevatorFromFloor', 'Ascenseur exigé à partir de l’étage', c.elevatorFromFloor, 1, 'data-criterion="elevatorFromFloor" placeholder="Indifférent"') +
     '</div><label class="check lease-check"><input type="checkbox" data-criterion="longTerm"' + (c.longTerm ? ' checked' : '') +
     '>Location longue durée exigée</label></div>' +
+    '<div class="form-section"><h2>Dimensions minimales du garage</h2>' +
+    '<p class="desc">Renseignez les mesures utiles à votre véhicule. Chaque champ est facultatif.</p>' +
+    '<div class="form-grid profile-grid">' + garageDimensions.map(({ minimum, label }) =>
+      numberField(minimum, label + ' (m)', c[minimum], 0.1, 'data-criterion="' + minimum + '" max="30" placeholder="Au choix"', 0.01)
+    ).join('') + '</div></div>' +
     '<div class="form-section"><fieldset class="amenities"><legend>Équipements et préférences</legend>' +
     '<p class="desc">Les éléments annoncés améliorent le classement. Une information manquante reste à confirmer.</p>' +
     '<div class="checks">' + Object.entries(amenityLabels).map(([key, title]) =>
@@ -1041,6 +1053,19 @@ function matchDetail(match) {
       const items = list(match[key]);
       return items.length ? '<h4>' + title + '</h4><ul>' + items.map(item => '<li>' + safe(item) + '</li>').join('') + '</ul>' : '';
     }).join('') + '</section>';
+}
+function garageDetail(row, criteria) {
+  const relevant = knownGarage(row) || garageDimensions.some(({ minimum, field }) => numeric(row[field]) || numeric(criteria[minimum]));
+  if (!relevant) return '';
+  const unknown = garageDimensions.some(({ field }) => !numeric(row[field]));
+  const rows = garageDimensions.map(({ minimum, field, label }) => {
+    const value = numeric(row[field]) ? metres(row[field]) : 'Non renseigné';
+    const target = numeric(criteria[minimum]) ? ' · minimum souhaité ' + metres(criteria[minimum]) : '';
+    return '<dt>' + label + '</dt><dd>' + value + target + '</dd>';
+  }).join('');
+  return '<section class="match-detail"><h3>Accès au garage</h3>' +
+    (unknown ? '<p><strong>Compatibilité à confirmer</strong></p>' : '') +
+    '<dl>' + rows + '</dl><p class="hint">En visite, vérifiez la pente, les ruptures de niveau, la manœuvre et l’ouverture des portières.</p></section>';
 }
 function showDetail(id) {
   const selectedOrigin = currentPage() === 'dossier' ? 'baseline' : 'live';
@@ -1114,7 +1139,7 @@ function showDetail(id) {
   ]) {
     if (plain(r[field])) facts.push([title, r[field]]);
   }
-  const commute = r.commuteReference,
+  const commute = r.origin === 'baseline' ? r.commuteReference : null,
     routeUrl = webUrl(commute?.url),
     routeLabel = plain(commute?.label);
   const commuteDetails =
@@ -1162,6 +1187,7 @@ function showDetail(id) {
     facts.map(([key, value]) => '<dt>' + safe(key) + '</dt><dd>' + safe(value) + '</dd>').join('') +
     '</dl>' +
     matchDetail(r.match) +
+    garageDetail(r, ui.data.settings.criteria || {}) +
     commuteDetails +
     (scores
       ? '<details class="score-detail"><summary>Détail de la note</summary><ul>' +
@@ -1172,9 +1198,7 @@ function showDetail(id) {
     (descriptive(r.notes)
       ? '<h3>Observations</h3><p class="details-notes">' + safe(descriptive(r.notes)) + '</p>'
       : '') +
-    '<p class="hint">Disponibilité à confirmer auprès de l’annonceur.' +
-    (knownGarage(r) ? ' Les dimensions et l’accès du stationnement sont à vérifier auprès de l’annonceur.' : '') +
-    '</p>' +
+    '<p class="hint">Disponibilité à confirmer auprès de l’annonceur.</p>' +
     (link
       ? '<p><a class="secondary" target="_blank" rel="noopener noreferrer" href="' +
         safe(link) +

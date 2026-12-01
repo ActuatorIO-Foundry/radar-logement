@@ -8,6 +8,11 @@
   const parking = {closed: 'Box fermé', garage: 'Garage annoncé', space: 'Place annoncée', none: 'Aucun stationnement annoncé'};
   const origins = {manual: 'Saisie personnelle', baseline: 'Dossier importé', live: 'Recherche en ligne'};
   const confidence = {high: 'Élevée', medium: 'Moyenne', low: 'Faible'};
+  const garageDimensions = [
+    ['garageLength', 'Longueur intérieure'],
+    ['garageWidth', 'Largeur intérieure'],
+    ['garageDoorWidth', 'Passage de porte'],
+  ];
   const selected = new Set();
   let listings = new Map();
   let dialog;
@@ -66,6 +71,20 @@
     return unknown;
   }
 
+  function hasGarageDimensions(row) {
+    if (garageDimensions.some(([key]) => Number.isFinite(row[key]) && row[key] > 0)) return true;
+    return ['matched', 'missing', 'conflicts'].some(group => row.match?.[group]?.some(
+      label => /^(?:Longueur intérieure|Largeur intérieure|Largeur de passage de la porte) du garage\b/i.test(label)
+    ));
+  }
+
+  function garageMeasurements(row) {
+    return garageDimensions.map(([key, label]) => {
+      const value = row[key];
+      return label + ' ' + (Number.isFinite(value) && value > 0 ? number.format(value) + ' m' : 'à confirmer');
+    }).join(' · ');
+  }
+
   function level(row) {
     if (row.floor === 0) return 'Rez-de-chaussée';
     return Number.isFinite(row.floor) ? String(row.floor) : (row.floor || unknown);
@@ -85,6 +104,7 @@
     ['Étage', level],
     ['Ascenseur', row => row.elevator === true ? 'Oui' : row.elevator === false ? 'Non' : unknown],
     ['Stationnement', row => parking[row.garage] || unknown],
+    ['Dimensions du box', garageMeasurements, hasGarageDimensions],
     ['Coût du stationnement', parkingCost],
     ['Ameublement', row => ({unfurnished: 'Non meublé', furnished: 'Meublé'})[row.furnishing] || unknown],
     ['Bail', row => row.seasonal === true ? 'Saisonnier ou temporaire' : row.longTerm === true ? 'Longue durée' : row.longTerm === false ? 'Durée limitée' : unknown],
@@ -111,7 +131,8 @@
       header.append(th);
     }
     const body = table.createTBody();
-    for (const [label, read] of fields) {
+    for (const [label, read, relevant] of fields) {
+      if (relevant && !rows.some(relevant)) continue;
       const tr = body.insertRow();
       const th = element('th', label);
       th.scope = 'row';

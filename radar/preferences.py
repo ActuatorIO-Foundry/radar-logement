@@ -15,13 +15,19 @@ AMENITY_LABELS = {
     "quiet": "Environnement calme",
 }
 FURNISHINGS = {"unfurnished": "non meublé", "furnished": "meublé"}
+GARAGE_DIMENSIONS = (
+    ("minGarageLength", "garageLength", "Longueur intérieure du garage"),
+    ("minGarageWidth", "garageWidth", "Largeur intérieure du garage"),
+    ("minGarageDoorWidth", "garageDoorWidth", "Largeur de passage de la porte du garage"),
+)
 PARKING = {"space": "place de stationnement", "garage": "garage", "closed": "box fermé"}
 
 
 def defaults():
     """Un nouveau profil indépendant à chaque appel."""
     return dict(minBedrooms=2, minArea=None, groundFloor="exclude", furnishing="any",
-                parking="any", maxDpe=None, elevatorFromFloor=None, amenities=[], longTerm=True)
+                parking="any", minGarageLength=None, minGarageWidth=None, minGarageDoorWidth=None,
+                maxDpe=None, elevatorFromFloor=None, amenities=[], longTerm=True)
 
 
 def validate(criteria):
@@ -38,8 +44,12 @@ def validate(criteria):
             continue
         if type(value) is not int or value < minimum:
             raise ValueError(f"{label} : indiquez un entier supérieur ou égal à {minimum}.")
+    for key, _, label in GARAGE_DIMENSIONS:
+        value = result[key]
+        if value is not None and not valid_measurement(value):
+            raise ValueError(f"{label} : indiquez une mesure entre 0,10 et 30 m.")
     for key, options in (("groundFloor", ("allow", "preferAbove", "exclude")),
-                         ("furnishing", ("any", *FURNISHINGS)), ("parking", ("any", *PARKING))):
+                         ("furnishing", ("any", "preferUnfurnished", *FURNISHINGS)), ("parking", ("any", *PARKING))):
         if result[key] not in options:
             raise ValueError(f"Valeur non reconnue pour {key}.")
     dpe = result["maxDpe"]
@@ -103,12 +113,31 @@ def _presence(clause, match):
     return True
 
 
+# Seules des lignes explicitement étiquetées en mètres font foi, sans déduction de la surface.
+_MEASUREMENTS = {
+    "garageLength": r"longueur interieure du (?:garage|box)",
+    "garageWidth": r"largeur interieure du (?:garage|box)",
+    "garageDoorWidth": r"largeur (?:de passage (?:utile )?de la porte|utile de la porte) du (?:garage|box)",
+}
+
+
+def _measurements(text):
+    result = {}
+    for key, label in _MEASUREMENTS.items():
+        pattern = rf"(?:^|[;.!\n])\s*{label}\s*[:=]\s*(\d{{1,2}}(?:[.,]\d{{1,3}})?)\s*(?:m|metres?)\s*(?=$|[;.!\n])"
+        values = {float(m[1].replace(",", ".")) for m in re.finditer(pattern, text)}
+        if len(values) == 1 and valid_measurement(value := values.pop()):
+            result[key] = value
+    return result
+
+
 def facts_from_text(text):
     """Les champs absents, contradictoires ou uniquement envisagés restent inconnus."""
     facts = {"amenities": {}}
     if not isinstance(text, str) or not text.strip():
         return facts
     normalized = _normalized(text)
+    facts.update(_measurements(normalized))
     # Aucune assimilation automatique entre une cuisine équipée et les appareils présents.
     clauses = re.findall(r"[^;.?!\n]+[?]?", normalized)
     clauses = [part.strip() for clause in clauses for part in re.split(r"\b(?:mais|cependant|en revanche)\b", clause)]
@@ -145,6 +174,14 @@ def facts_from_text(text):
     return facts
 
 
+def valid_measurement(value):
+    return type(value) in (float, int) and 0.1 <= value <= 30
+
+
+def parking_required(criteria):
+    return criteria["parking"] != "any" or any(criteria[key] is not None for key, _, _ in GARAGE_DIMENSIONS)
+
+
 def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
@@ -179,7 +216,7 @@ def evaluate(fresh_listing, settings):
     if _number(limit) and _number(quoted) and quoted > limit and basis in ("CC", "HC"):
         budget = require(False, budget_note, f"loyer affiché de {quoted:g} € {basis} déjà supérieur au plafond")
     elif basis != "CC" or not _number(price) or price <= 0:
-        surcharge = (basis == "CC" and criteria["parking"] != "any" and row.get("parkingIncluded") is False
+        surcharge = (basis == "CC" and parking_required(criteria) and row.get("parkingIncluded") is False
                      and not _number(row.get("garageExtra")))
         budget = require(None, budget_note, "supplément du stationnement à chiffrer" if surcharge else "total mensuel à confirmer")
     elif _number(limit) and price > limit:
@@ -207,8 +244,10 @@ def evaluate(fresh_listing, settings):
         prefer(above, "Étage supérieur au rez-de-chaussée")
 
     furnishing = criteria["furnishing"]
-    if furnishing != "any":
-        actual = row.get("furnishing")
+    actual = row.get("furnishing")
+    if furnishing == "preferUnfurnished":
+        prefer(actual == "unfurnished" if actual in FURNISHINGS else None, "Logement non meublé de préférence")
+    elif furnishing != "any":
         require(actual == furnishing if actual in FURNISHINGS else None, "Logement " + FURNISHINGS[furnishing],
                 FURNISHINGS.get(actual, "à confirmer"))
     parking = criteria["parking"]
@@ -221,6 +260,18 @@ def evaluate(fresh_listing, settings):
             satisfied = order[actual] >= order[parking]
         require(satisfied, "Stationnement requis : " + PARKING[parking],
                 PARKING.get(actual, "absent" if actual == "none" else "à confirmer"))
+    dimensions = [(criteria[key], field, label) for key, field, label in GARAGE_DIMENSIONS if criteria[key] is not None]
+    for index, (minimum, field, label) in enumerate(dimensions):
+        observed = row.get(field)
+        if row.get("garage") in ("none", "space"):
+            fits, detail = False, "aucun garage signalé pour ce stationnement"
+        elif valid_measurement(observed):
+            fits, detail = observed >= minimum, f"{observed:g} m annoncés"
+        else:
+            fits, detail = None, "mesure à demander"
+        if index == 0:
+            detail += ". Manœuvre et pente à vérifier en visite."
+        require(fits, f"{label} ≥ {minimum:g} m", detail)
     if criteria["maxDpe"]:
         dpe = row.get("dpe")
         documented = isinstance(dpe, str) and dpe.upper() in tuple("ABCDEFG")

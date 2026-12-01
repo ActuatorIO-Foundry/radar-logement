@@ -74,6 +74,14 @@ class TestRentalPipeline(unittest.TestCase):
         self.assertIsNone(unpriced["price"])
         self.assertEqual(unpriced["status"], "review")
 
+    def test_fresh_inspection_records_and_then_rechecks_garage_measurements(self):
+        profile = dict(SETTINGS, criteria={"minGarageWidth":2.7})
+        _, first = probe(result=dict(FULL, garageWidth=2.75), settings=profile)
+        self.assertEqual((first[0]["status"], first[0]["garageWidth"]), ("candidate", 2.75))
+        next_run, refreshed = probe(first, result=dict(FULL, text=FULL["text"] + " Garage de 15 m²."), settings=profile)
+        self.assertEqual((next_run["changed"], refreshed[0]["status"]), (1, "review"))
+        self.assertNotIn("garageWidth", refreshed[0])
+
     def test_baseline_is_immutable_and_sparse_refresh_discards_stale_evidence(self):
         old = {"origin":"baseline", "id":"C01", "url":"https://primary.example/lot/12",
                "aliases":[URL], "city":"Toulon", "title":"Version vérifiée", "score":72,

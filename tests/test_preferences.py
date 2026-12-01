@@ -45,6 +45,44 @@ class PreferencesTests(unittest.TestCase):
         self.assertEqual(sum(evaluation["scoreWeights"].values()), 100)
         self.assertEqual(sum(evaluation["scoreBreakdown"].values()), evaluation["score"])
 
+    def test_unfurnished_preference_is_optional_and_unknown_is_reported(self):
+        for actual, hits, known in [("unfurnished", 1, 1), ("furnished", 0, 1), (None, 0, 0)]:
+            result = self.evaluate(dict(self.home, furnishing=actual), furnishing="preferUnfurnished")
+            self.assertEqual((result["status"], result["match"]["preferenceHits"], result["match"]["preferenceKnown"]),
+                             ("candidate", hits, known))
+            self.assertEqual(result["scoreBreakdown"]["preferences"], hits * 15)
+
+    def test_garage_measurements_are_separate_and_require_evidence(self):
+        profile = dict(minGarageLength=5.2, minGarageWidth=2.7, minGarageDoorWidth=2.4)
+        good = dict(self.home, garage="closed", garageLength=5.2, garageWidth=2.72, garageDoorWidth=2.4)
+        result = self.evaluate(good, **profile)
+        self.assertEqual(result["status"], "candidate")
+        self.assertTrue(any("pente" in note for note in result["match"]["matched"]))
+        for field in ("garageLength", "garageWidth", "garageDoorWidth"):
+            with self.subTest(field=field):
+                self.assertEqual(self.evaluate(dict(good, **{field:None}), **profile)["status"], "review")
+                self.assertEqual(self.evaluate(dict(good, **{field:2.1}), **profile)["status"], "excluded")
+        self.assertEqual(self.evaluate(dict(self.home, garage="none"), **profile)["status"], "excluded")
+        self.assertEqual(self.evaluate(dict(self.home, garage="space"), **profile)["status"], "excluded")
+        self.assertEqual(self.evaluate(dict(self.home, garageExtra=80, parkingIncluded=False), **profile)["price"], 980)
+        self.assertIsNone(self.evaluate(dict(good, parkingIncluded=False), **profile)["price"])
+
+    def test_only_explicit_metre_labels_are_parsed(self):
+        facts = fresh_facts({"text":"Longueur intérieure du garage : 5,50 m. Largeur intérieure du box = 2.8 mètres. "
+                                   "Largeur de passage utile de la porte du garage : 2,45 m."})
+        self.assertEqual([facts[k] for k in ("garageLength","garageWidth","garageDoorWidth")], [5.5, 2.8, 2.45])
+        for text in ["Garage : 16 m². Dimensions 5 × 3 m.", "Longueur intérieure du garage : 5,2 m².",
+                     "Largeur intérieure du garage : 3 m à confirmer.", "Longueur intérieure du garage : 5,2 m ?",
+                     "Longueur intérieure du garage : 5 m. Longueur intérieure du garage : 4 m."]:
+            with self.subTest(text=text):
+                self.assertFalse(any(k.startswith("garage") for k in fresh_facts({"text":text})))
+        self.assertEqual(fresh_facts({"garageWidth":2.7})["garageWidth"], 2.7)
+        self.assertNotIn("garageWidth", fresh_facts({"garageWidth":True}))
+        self.assertEqual(validate({"minGarageWidth":0.1, "minGarageLength":30})["minGarageWidth"], 0.1)
+        for invalid in [True, "2,7", 0.01, 31, float("nan")]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate({"minGarageWidth":invalid})
+
     def test_conditional_elevator_and_unknowns(self):
         self.assertEqual(self.evaluate(elevatorFromFloor=3)["status"], "candidate")
         self.assertEqual(self.evaluate(elevatorFromFloor=2)["status"], "review")

@@ -60,6 +60,21 @@ class ManualListingTests(unittest.TestCase):
         self.assertTrue(row["elevator"])
         self.assertEqual(row["status"], "excluded")
 
+    def test_partial_garage_measurements_and_valid_bounds(self):
+        row, _ = self.add(garage="closed", garageLength=5.28, garageDoorWidth=None)
+        self.assertEqual(self.store.listings()[0]["garageLength"], 5.28)
+        self.assertIsNone(row["garageWidth"])
+        self.assertIsNone(row["garageDoorWidth"])
+        row, _ = self.add(url=self.base["url"] + "0", garageLength=30, garageWidth=2.835,
+                          garageDoorWidth=0.1)
+        self.assertEqual((row["garageLength"], row["garageWidth"], row["garageDoorWidth"]),
+                         (30, 2.835, 0.1))
+        for field in ("garageLength", "garageWidth", "garageDoorWidth"):
+            for value in (0.099, 30.001, "2,8", False, float("nan")):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    self.add(**{field: value})
+        self.assertEqual(len(self.store.listings()), 2)
+
     def test_repeated_capture_preserves_data_and_personal_followup(self):
         original, _ = self.add(floor=2)
         followup = {"stage": "visit", "note": "Mesurer la porte du box", "visitDate": "2027-01-19"}

@@ -28,6 +28,18 @@
         </div>
       </div>
       <details class="form-section">
+        <summary>Dimensions du garage</summary>
+        <p class="hint">Indiquez les mesures connues. La pente de la rampe et l’espace de manœuvre se vérifient en visite.</p>
+        <div class="form-grid">
+          <label class="form-field"><span>Longueur intérieure (m)</span>
+            <input name="garageLength" type="number" step="any" min="0.1" max="30" inputmode="decimal"></label>
+          <label class="form-field"><span>Largeur intérieure (m)</span>
+            <input name="garageWidth" type="number" step="any" min="0.1" max="30" inputmode="decimal"></label>
+          <label class="form-field"><span>Largeur de passage de la porte (m)</span>
+            <input name="garageDoorWidth" type="number" step="any" min="0.1" max="30" inputmode="decimal"></label>
+        </div>
+      </details>
+      <details class="form-section">
         <summary>Bail, confort et description</summary>
         <div class="form-grid">
           <label class="form-field"><span>Durée du bail</span><select name="lease">
@@ -70,7 +82,7 @@
     event.preventDefault();
     if (submit.disabled) return;
     const payload = Object.fromEntries(new FormData(form));
-    for (const key of ['price', 'area', 'bedrooms', 'floor']) {
+    for (const { name: key } of form.querySelectorAll('input[type="number"]')) {
       if (payload[key] === '') delete payload[key];
       else payload[key] = Number(payload[key]);
     }
@@ -89,7 +101,7 @@
       if (!response.ok) throw new Error(row.error || 'Enregistrement refusé.');
       const created = response.status === 201;
       form.reset();
-      dialog.querySelector('details').open = false;
+      for (const section of form.querySelectorAll('details')) section.open = false;
       dialog.close();
       window.dispatchEvent(new CustomEvent('radar:manual-saved', { detail: { id: row.id, created, row } }));
     } catch (reason) {

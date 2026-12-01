@@ -144,6 +144,9 @@ def fresh_facts(row):
     if isinstance(amenities, dict):
         facts["amenities"].update({key: value for key, value in amenities.items()
                                    if key in preferences.AMENITY_LABELS and type(value) is bool})
+    for _, field, _ in preferences.GARAGE_DIMENSIONS:
+        if preferences.valid_measurement(row.get(field)):
+            facts[field] = row[field]
     fields = ("city", "area", "bedrooms", "floor", "garage", "longTerm", "seasonal", "dpe",
               "furnishing", "elevator", "parkingIncluded", "garageExtra", "agency", "agencyName",
               "agencyReference", "reference")
@@ -196,7 +199,7 @@ def assess_listing(row, settings):
             listed = round(listed - extra, 2)
     basis = row.get("priceBasis") or row.get("price_basis")
     total = listed if numeric(listed) and listed > 0 and basis == "CC" else None
-    if total is not None and criteria["parking"] != "any" and row.get("parkingIncluded") is False:
+    if total is not None and preferences.parking_required(criteria) and row.get("parkingIncluded") is False:
         extra = row.get("garageExtra")
         total = round(total + extra, 2) if numeric(extra) and extra >= 0 else None
     prices = dict(price=total, listedPrice=listed, priceBasis=basis)
@@ -322,7 +325,8 @@ def changed(old, updated, outcome):
     if old.get("status") == "unavailable":
         return True
     for field in ("listedPrice", "priceBasis", "garageExtra", "garage", "area", "bedrooms", "floor",
-                  "parkingIncluded", "furnishing", "elevator", "amenities", "longTerm", "seasonal", "dpe"):
+                  "parkingIncluded", "furnishing", "elevator", "amenities", "longTerm", "seasonal", "dpe",
+                  "garageLength", "garageWidth", "garageDoorWidth"):
         before, after = old.get(field), updated.get(field)
         if field == "floor" and isinstance(before, str):
             match = re.fullmatch(r"(\d+)(?:er|e|eme)?(?:/\d+)?", fold(before).replace(" ", "/"))
