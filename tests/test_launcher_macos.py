@@ -53,7 +53,7 @@ class MacLauncherTest(unittest.TestCase):
             with self.subTest(active=active), \
                  patch.object(launcher, 'read_local', side_effect=[HEALTH, {'active': active}]), \
                  patch.object(launcher, 'preview_owner', return_value=(99, Path('pid'), Path('data'))), \
-                 patch.object(launcher, '_addresses', side_effect=launcher.AccessError('DNS')), \
+                 patch.object(launcher, 'check_source_connection', side_effect=launcher.AccessError('DNS')), \
                  patch.object(launcher.os, 'kill') as stop:
                 with self.assertRaisesRegex(RuntimeError, 'recherche|DNS'):
                     launcher.prepare(9876, Path('/unused'))

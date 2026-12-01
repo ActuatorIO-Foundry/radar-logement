@@ -1,4 +1,5 @@
-"""Small HTTPS-only reader with DNS pinning, per-origin politeness and robots checks."""
+"""HTTPS-only reader with pinned direct access or the configured HTTP CONNECT proxy."""
+import base64
 import http.client
 import ipaddress
 import re
@@ -8,7 +9,8 @@ import threading
 import time
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, unquote_to_bytes, urljoin, urlsplit, urlunsplit
+from urllib.request import getproxies, proxy_bypass
 
 from .sources import HOSTS
 
@@ -80,6 +82,56 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         raise errors[-1]
 
 
+def _connection(host):
+    """Direct connections pin public DNS. A configured proxy resolves the allowlisted host itself."""
+    routes = getproxies()
+    proxy = routes.get("https") or routes.get("all")
+    if not proxy or proxy_bypass(host + ":443"):
+        return _PinnedHTTPS(host, timeout=TIMEOUT, context=_CONTEXT)
+    if "://" not in proxy:
+        proxy = "http://" + proxy
+    try:
+        parsed = urlsplit(proxy)
+        if (parsed.scheme != "http" or not parsed.hostname or parsed.path not in ("", "/")
+                or parsed.query or parsed.fragment or re.search(r"[\x00-\x20\\\x7f]", proxy)):
+            raise ValueError
+        port = parsed.port if parsed.port is not None else 80
+        if not port:
+            raise ValueError
+    except ValueError:
+        raise AccessError("Configuration du proxy invalide. Un proxy HTTP prenant en charge CONNECT est requis.") from None
+    headers = {"Host": host + ":443"}
+    if parsed.username is not None:
+        credentials = unquote_to_bytes(parsed.username) + b":" + unquote_to_bytes(parsed.password or "")
+        headers["Proxy-Authorization"] = "Basic " + base64.b64encode(credentials).decode("ascii")
+    conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=TIMEOUT, context=_CONTEXT)
+    conn.set_tunnel(host, 443, headers=headers)
+    return conn
+
+
+def _transport_error(exc):
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return AccessError("Le certificat TLS du site n’a pas pu être vérifié.")
+    refused = re.match(r"Tunnel connection failed: ([0-9]{3})\b", str(exc))
+    if refused:
+        status = int(refused[1])
+        outcome = "blocked" if status in (401, 403, 407, 429, 451) else "unverified"
+        return AccessError(f"Le proxy n’a pas établi la connexion (HTTP {status}).", outcome)
+    return AccessError(f"Accès réseau impossible ({type(exc).__name__}).")
+
+
+def check_source_connection(host):
+    """Check the same HTTPS route used by the collector without fetching a page."""
+    target = urlsplit(safe_url(f"https://{host}/")).hostname
+    conn = _connection(target)
+    try:
+        conn.connect()
+    except (OSError, http.client.HTTPException) as exc:
+        raise _transport_error(exc) from None
+    finally:
+        conn.close()
+
+
 @dataclass
 class Reply:
     url: str
@@ -108,7 +160,7 @@ def _request(url, limit, delay=0.35):
             raise AccessError("Source en temporisation (politesse ou Retry-After).", "blocked")
         if pause > 0:
             time.sleep(pause)
-        conn = _PinnedHTTPS(host, timeout=TIMEOUT, context=_CONTEXT)
+        conn = _connection(host)
         try:
             conn.request("GET", p.path + ("?" + p.query if p.query else ""), headers={
                 "User-Agent": AGENT + "/1.0", "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.2",
@@ -131,7 +183,7 @@ def _request(url, limit, delay=0.35):
                 body = raw.decode("utf-8", errors="replace")
             return Reply(url, resp.status, resp.headers, body)
         except (OSError, http.client.HTTPException) as exc:
-            raise AccessError(f"Accès réseau impossible ({type(exc).__name__}).") from exc
+            raise _transport_error(exc) from None
         finally:
             _NEXT[host] = time.monotonic() + delay
             conn.close()

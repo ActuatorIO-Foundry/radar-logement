@@ -16,7 +16,7 @@ from contextlib import closing, contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from radar.public_http import AccessError, _addresses
+from radar.public_http import AccessError, check_source_connection
 from server import data_directory
 
 APP = 'radar-logement-community'
@@ -66,12 +66,12 @@ def preview_owner(port):
 def terminal_site():
     for host in SITES:
         try:
-            if _addresses(host):
-                return host
+            check_source_connection(host)
+            return host
         except AccessError:
             continue
-    raise RuntimeError('Ce Terminal ne peut résoudre aucune des trois agences testées. '
-                       'Vérifiez votre connexion, son DNS ou le VPN, puis rouvrez Radar.command.')
+    raise RuntimeError('Ce Terminal ne peut joindre aucune des trois agences en HTTPS. '
+                       'Vérifiez la connexion, le DNS, le proxy ou le VPN, puis rouvrez Radar.command.')
 
 
 @contextmanager
@@ -113,7 +113,7 @@ def prepare(port, destination):
         last = metrics.get('lastRun') or {}
         if (last.get('stats') or {}).get('networkIssue') == 'dns' or 'dns' in str(last.get('error') or '').lower():
             site = terminal_site()
-            raise RuntimeError(f'Ce Terminal résout {site}, mais le dernier contrôle du radar a échoué. '
+            raise RuntimeError(f'Ce Terminal peut joindre {site}, mais le dernier contrôle du radar a échoué. '
                                'Fermez le radar depuis son terminal avec Ctrl+C, puis double-cliquez sur Radar.command.')
         return  # A regular instance supports reopening its existing UI, including its login.
     if metrics.get('active') is not False:
@@ -131,7 +131,7 @@ def prepare(port, destination):
         with stage_profile(source, destination):
             if preview_owner(port) != owner:
                 raise RuntimeError('L’instance du radar a changé. Relancez Radar.command.')
-            print(f'{site} est résolu depuis ce Terminal. Reprise de votre profil…', flush=True)
+            print(f'{site} est accessible en HTTPS depuis ce Terminal. Reprise de votre profil…', flush=True)
             os.kill(pid, signal.SIGINT)
             for _ in range(60):
                 try:

@@ -98,6 +98,7 @@ class DiscoveryTests(unittest.TestCase):
     def test_dns_failure_survives_robots_cache_and_preserves_backoff(self):
         host = "www.dufour.immo"
         with patch.object(public_http, "_CACHE", {}), patch.object(public_http, "_NEXT", {}), \
+                patch.object(public_http, "getproxies", return_value={}), \
                 patch.object(public_http.socket, "getaddrinfo", side_effect=socket.gaierror(-2, "Name lookup failed")) as resolve:
             for _ in range(2):
                 result = crawler.inspect_listing(DETAIL)
