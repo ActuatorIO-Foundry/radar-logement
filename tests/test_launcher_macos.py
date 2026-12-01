@@ -17,15 +17,18 @@ HEALTH = {'application': launcher.APP}
 # loopback socket. Using TCPServer keeps reverse DNS out of a strictly local test.
 PREVIEW = r"""
 import faulthandler
+faulthandler.dump_traceback_later(10)
+
 import fcntl
 import json
+import signal
 import socketserver
 import sqlite3
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-faulthandler.dump_traceback_later(10)
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
