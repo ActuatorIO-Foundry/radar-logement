@@ -16,6 +16,15 @@ HEALTH = {'application': launcher.APP}
 
 
 class MacLauncherTest(unittest.TestCase):
+    def test_silent_port_is_classified_by_its_listener(self):
+        with patch.object(launcher, 'read_local', side_effect=TimeoutError), \
+             patch.object(launcher, 'lsof', side_effect=[[], ['99']]), \
+             patch.object(launcher.os, 'kill') as stop:
+            launcher.prepare(9876, Path('/unused'))
+            with self.assertRaisesRegex(RuntimeError, 'ne répond pas'):
+                launcher.prepare(9876, Path('/unused'))
+            stop.assert_not_called()
+
     def test_idle_ordinary_instance_reopens(self):
         with patch.object(launcher, 'read_local', side_effect=[HEALTH, {'active': False}]), \
              patch.object(launcher, 'preview_owner', return_value=None), \

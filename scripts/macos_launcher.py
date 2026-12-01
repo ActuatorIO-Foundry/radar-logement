@@ -105,6 +105,10 @@ def prepare(port, destination):
         health = read_local(port, '/health')
     except ConnectionRefusedError:
         return
+    except TimeoutError:
+        if lsof('-iTCP:' + str(port), '-sTCP:LISTEN', '-t'):
+            raise RuntimeError(f'Le service sur le port {port} ne répond pas pour le moment.') from None
+        return
     if health.get('application') != APP:
         raise RuntimeError(f'Le port {port} appartient à un autre service.')
     owner = preview_owner(port)
@@ -134,9 +138,7 @@ def prepare(port, destination):
             print(f'{site} est accessible en HTTPS depuis ce Terminal. Reprise de votre profil…', flush=True)
             os.kill(pid, signal.SIGINT)
             for _ in range(60):
-                try:
-                    read_local(port, '/health')
-                except (ConnectionRefusedError, ConnectionResetError, http.client.RemoteDisconnected):
+                if not lsof('-iTCP:' + str(port), '-sTCP:LISTEN', '-t'):
                     if not lsof('-a', '-p', str(pid), '-t', str(source / '.instance.lock')):
                         break
                 time.sleep(.1)

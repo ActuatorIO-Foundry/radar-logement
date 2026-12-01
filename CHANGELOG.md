@@ -1,5 +1,9 @@
 # Historique des versions
 
+## 1.1.1 · 1er décembre 2026
+
+- Sur macOS, le lanceur vérifie si un processus écoute sur un port local silencieux. Il attend ensuite la libération du port et du verrou de données avant de reprendre une prévisualisation.
+
 ## 1.1.0 · 1er décembre 2026
 
 - Sélecteur de communes hors ligne avec codes postaux, départements et sélection multiple. Chaque commune de départ peut recevoir son propre rayon de 0 à 50 km. Les secteurs qui se recouvrent sont dédupliqués.
