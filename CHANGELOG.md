@@ -2,7 +2,7 @@
 
 ## 1.1.1 · 1er décembre 2026
 
-- Sur macOS, le lanceur vérifie si un processus écoute sur un port local silencieux. Il attend ensuite la libération du port et du verrou de données avant de reprendre une prévisualisation.
+- L’interface démarre même si la résolution inverse du nom de la machine est indisponible. Sur macOS, le lanceur vérifie si un processus écoute sur un port local silencieux et attend la libération du port et du verrou de données avant de reprendre une prévisualisation.
 
 ## 1.1.0 · 1er décembre 2026
 

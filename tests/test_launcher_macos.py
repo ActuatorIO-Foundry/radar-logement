@@ -1,4 +1,3 @@
-import os
 import selectors
 import subprocess
 import sys
@@ -6,13 +5,57 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlsplit
 
 from radar.seed import default_settings
 from radar.store import Store
 from scripts import macos_launcher as launcher
 
 HEALTH = {'application': launcher.APP}
+
+
+# This process represents an installed preview. It owns a real macOS file lock and
+# loopback socket. Using TCPServer keeps reverse DNS out of a strictly local test.
+PREVIEW = r"""
+import faulthandler
+import fcntl
+import json
+import socketserver
+import sqlite3
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+faulthandler.dump_traceback_later(10)
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/health':
+            payload = {'application': 'radar-logement-community'}
+        elif self.path == '/api/metrics':
+            with closing(sqlite3.connect('.local/data/radar.sqlite3')) as db:
+                active = db.execute("SELECT 1 FROM runs WHERE status IN ('queued','running') LIMIT 1").fetchone()
+            payload = {'active': bool(active)}
+        else:
+            self.send_error(404)
+            return
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass
+
+with Path('.local/data/.instance.lock').open('a+b') as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with socketserver.TCPServer(('127.0.0.1', 0), Handler) as service:
+        print(service.server_address[1], flush=True)
+        try:
+            service.serve_forever()
+        except KeyboardInterrupt:
+            pass
+"""
 
 
 class MacLauncherTest(unittest.TestCase):
@@ -92,16 +135,18 @@ class MacLauncherTest(unittest.TestCase):
             store.update_settings({'communes': ['Rennes']})
             run = store.create_run()
             store.update_run(run['id'], lambda item: item.update(status='failed', error='Diagnostic fictif'))
-            env = dict(os.environ, RADAR_DATA_DIR=str(data), RADAR_TOKEN='')
-            proc = subprocess.Popen([sys.executable, str(launcher.ROOT / 'server.py'), '--host', '127.0.0.1', '--port', '0'],
-                                    cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            with (root / 'preview.log').open('w') as log:
+                proc = subprocess.Popen([sys.executable, '-I', '-S', '-u', '-c', PREVIEW],
+                                        cwd=root, stdout=subprocess.PIPE, stderr=log, text=True)
             try:
                 with selectors.DefaultSelector() as ready:
                     ready.register(proc.stdout, selectors.EVENT_READ)
-                    self.assertTrue(ready.select(20), 'Le serveur de test ne signale pas son démarrage.')
-                line = proc.stdout.readline().rstrip()
-                self.assertTrue(line.startswith('Radar logement · http://127.0.0.1:'), line)
-                port = urlsplit(line.split(' · ', 1)[1]).port
+                    self.assertTrue(ready.select(20),
+                                    f"Démarrage du témoin : code={proc.poll()}, {(root / 'preview.log').read_text()}")
+                line = proc.stdout.readline().strip()
+                self.assertTrue(line.isdecimal(),
+                                f"Port du témoin : {line!r}, {(root / 'preview.log').read_text()}")
+                port = int(line)
                 self.assertEqual(launcher.read_local(port, '/health')['application'], launcher.APP)
                 marker = root / '.local/session-preview.pid'
                 marker.write_text(str(proc.pid))

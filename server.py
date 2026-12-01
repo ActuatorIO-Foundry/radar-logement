@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 from radar import __version__
 from radar.followup import with_followups, update_followup
@@ -185,6 +186,14 @@ class Radar:
             self.store.update_run(item['id'], lambda r: r.update(status='failed', finishedAt=now(), error='Le processus de recherche n’a pas pu démarrer.'))
             raise
         return item
+
+class RadarHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally performs a reverse DNS lookup for its display name.
+        # The local UI and health endpoint must start even when DNS is unavailable.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = f"Radar/{__version__}"
@@ -353,7 +362,7 @@ def main():
     with exclusive_store(loc):
         store = Store(loc, load_baseline(), default_settings())
         app = Radar(store, token, local, run, discover, inspect_listing)
-        with ThreadingHTTPServer((opts.host, opts.port), functools.partial(Handler, app=app)) as http:
+        with RadarHTTPServer((opts.host, opts.port), functools.partial(Handler, app=app)) as http:
             store.recover()
             url = f'http://127.0.0.1:{http.server_port}/'
             print(f'Radar logement · {url}\nDonnées : {loc.resolve()}\nCtrl+C pour arrêter.', flush=True)

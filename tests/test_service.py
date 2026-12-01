@@ -109,6 +109,14 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.request('PUT', '/api/settings', {'budgetMax': 650})[0], 400)
         self.assertEqual(self.request('GET', '/api/settings')[2]['budgetTarget'], 700)
 
+    def test_listener_starts_even_without_reverse_dns(self):
+        from unittest.mock import patch
+        from server import RadarHTTPServer
+        with patch('socket.getfqdn', side_effect=AssertionError('Reverse DNS requested')):
+            with RadarHTTPServer(('127.0.0.1', 0), Handler) as http:
+                self.assertEqual(http.server_name, '127.0.0.1')
+                self.assertGreater(http.server_port, 0)
+
     def test_commune_search_and_radius_use_insee_codes(self):
         hits = self.request('GET', '/api/communes?q=83190')[2]['communes']
         self.assertIn('83090', [town['code'] for town in hits])
