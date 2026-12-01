@@ -735,6 +735,19 @@ fieldset legend {
   color: #29583e;
   border-color: #cadbc4;
 }
+.network-help {
+  margin-bottom: 16px;
+  padding: 16px 20px;
+  background: var(--warning);
+  color: #594225;
+  border: 1px solid #e5cfa4;
+  border-radius: 11px;
+  overflow-wrap: anywhere;
+}
+.network-help h2 { margin: 0; font-size: 17px; }
+.network-help p, .network-help ol { margin: 8px 0; }
+.network-help summary { cursor: pointer; font-weight: 650; }
+.network-help li { margin-top: 6px; }
 .err {
   margin-top: 10px;
   white-space: pre-line;

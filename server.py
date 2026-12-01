@@ -6,6 +6,7 @@ import functools
 import hashlib
 import hmac
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -13,10 +14,12 @@ import mimetypes
 import os
 import re
 import secrets
+import shlex
 import sys
 import threading
 import time
 import webbrowser
+import zipfile
 from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,9 +29,31 @@ from radar import __version__
 from radar.followup import with_followups, update_followup
 from radar.store import AlreadyRunning, Store, encode, now
 ROOT = Path(__file__).resolve().parent
+MAC_LAUNCHER_URL = '/api/recovery/macos.zip'
 LOG = logging.getLogger('logement-radar')
 LOGIN = '<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Accès au Radar logement</title><link rel="stylesheet" href="/login.css"><main><h1>Radar logement</h1><p>Saisis le jeton configuré sur le service pour ouvrir ton espace de recherche.</p><form method="post" action="/session"><label>Jeton d’accès <input type="password" name="token" required autofocus autocomplete="current-password"></label><button>Ouvrir le radar</button></form></main></html>'
 LOGIN_STYLE = 'body{font:17px/1.5 system-ui;color:#192f30;background:#f8f6f0}main{max-width:28rem;margin:14vh auto;padding:2rem}input,button{box-sizing:border-box;display:block;font:inherit;width:100%;margin:1rem 0;padding:.65rem}button{background:#154c44;color:white;border:0;border-radius:6px;cursor:pointer}'
+
+def recovery_options(app):
+    if sys.platform == 'darwin' and app.local and not app.token and (ROOT / 'Radar.command').is_file():
+        return {'macLauncher': MAC_LAUNCHER_URL}
+    return {}
+
+
+def mac_launcher_zip(directory, port):
+    # Finder may extract the shortcut anywhere. Bind it to this local installation.
+    launcher = shlex.quote(str(ROOT / 'Radar.command'))
+    folder = shlex.quote(str(Path(directory).resolve()))
+    script = (f'#!/bin/sh\nexport RADAR_PORT={int(port)}\nexport RADAR_DATA_DIR={folder}\n'
+              f'exec {launcher}\n')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as archive:
+        entry = zipfile.ZipInfo('Relancer-Radar.command')
+        entry.create_system = 3
+        entry.external_attr = 0o100755 << 16
+        archive.writestr(entry, script.encode('utf-8'))
+    return buf.getvalue()
+
 
 def loopback(host):
     if host.lower() == 'localhost':
@@ -211,6 +236,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, LOGIN, 'text/html; charset=utf-8')
             return self.reply(401, {'error': 'Jeton requis. Ouvre la page d’accueil pour te connecter.'})
         if read:
+            if path == MAC_LAUNCHER_URL and recovery_options(app):
+                return self.reply(200, mac_launcher_zip(app.store.directory, self.server.server_port),
+                                  'application/zip', {'Content-Disposition': 'attachment; filename="Relancer-Radar.zip"'})
             if path == '/api/metrics':
                 return self.reply(200, app.store.metrics())
             if path == '/api/state':
@@ -220,6 +248,7 @@ class Handler(BaseHTTPRequestHandler):
                     'baselineDate': app.store.baseline_date(),
                     'listings': listings,
                     'runs': app.store.runs(),
+                    'recovery': recovery_options(app),
                     'integrations': {'dashboard': 'Scope', 'metricsUrl': '/api/metrics'}
                 })
             if path == '/api/runs':

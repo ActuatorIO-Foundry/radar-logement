@@ -48,7 +48,7 @@ class ServiceTest(unittest.TestCase):
         raw += ''.join(f'{name}: {value}\r\n' for name, value in headers.items()).encode() + b'\r\n' + body
         with self._pair() as (client, server):
             client.sendall(raw)
-            worker = threading.Thread(target=Handler, args=(server, ('127.0.0.1', 12345), SimpleNamespace()), kwargs={'app': self.app}, daemon=True)
+            worker = threading.Thread(target=Handler, args=(server, ('127.0.0.1', 12345), SimpleNamespace(server_port=8766)), kwargs={'app': self.app}, daemon=True)
             worker.start()
             with http.client.HTTPResponse(client) as resp:
                 resp.begin()
@@ -73,6 +73,31 @@ class ServiceTest(unittest.TestCase):
                 return row
             time.sleep(.02)
         self.fail('La recherche ne s’est pas terminée.')
+
+    def test_mac_recovery_download_uses_current_installation(self):
+        import io
+        import shlex
+        import zipfile
+        from unittest.mock import patch
+        from server import ROOT, MAC_LAUNCHER_URL
+        with patch('server.sys.platform', 'darwin'):
+            self.assertEqual(self.request('GET', '/api/state')[2]['recovery']['macLauncher'], MAC_LAUNCHER_URL)
+            code, headers, body = self.request('GET', MAC_LAUNCHER_URL)
+            self.assertEqual((code, headers.get_content_type()), (200, 'application/zip'))
+            with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                info, = archive.infolist()
+                self.assertEqual(info.external_attr >> 16, 0o100755)
+                script = archive.read(info).decode()
+                self.assertIn('export RADAR_PORT=8766\n', script)
+                self.assertIn('export RADAR_DATA_DIR=' + shlex.quote(str(self.directory.resolve())) + '\n', script)
+                self.assertIn('exec ' + shlex.quote(str(ROOT / 'Radar.command')) + '\n', script)
+            self.app.token = 'private-test-token'
+            self.assertEqual(self.request('GET', MAC_LAUNCHER_URL)[0], 401)
+            auth = {'Authorization': 'Bearer ' + self.app.token}
+            self.assertEqual(self.request('GET', MAC_LAUNCHER_URL, headers=auth)[0], 404)
+        with patch('server.sys.platform', 'linux'):
+            self.app.token = ''
+            self.assertEqual(self.request('GET', MAC_LAUNCHER_URL)[0], 404)
 
     def test_ui_health_and_filters(self):
         self.assertIn(b'Radar logement', self.request('GET', '/')[2])

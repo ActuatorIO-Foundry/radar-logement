@@ -517,8 +517,11 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
             stats["changed"] += 1
     stats["verified"] = len(verified)
     stats["unavailable"] = len(retired - verified)
-    emit("Vérification des fiches", "warning" if stats["blocked"] or stats["unverified"] else "completed",
-         f"{stats['verified']} fiche(s) publiée(s), {stats['unavailable']} retrait(s), {stats['blocked']} accès bloqué(s), {stats['unverified']} contrôle(s) incertain(s).")
+    if not targets and dns_domains:
+        emit("Vérification des fiches", "warning", "La collecte n’a fourni aucun lien à vérifier après les erreurs DNS.")
+    else:
+        emit("Vérification des fiches", "warning" if stats["blocked"] or stats["unverified"] else "completed",
+             f"{stats['verified']} fiche(s) publiée(s), {stats['unavailable']} retrait(s), {stats['blocked']} accès bloqué(s), {stats['unverified']} contrôle(s) incertain(s).")
     if stats["truncated"]:
         warn(f"{stats['truncated']} lien(s) au-delà de la limite régionale de {REGION_LIMIT}.")
     if stats["verified"]:
@@ -530,6 +533,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
     else:
         stats.update(status="partial", error="Aucune fiche vérifiable trouvée dans le périmètre interrogé.")
     if not stats["verified"] and len(dns_domains) >= 2:
+        stats["networkIssue"] = "dns"
         stats["error"] = (f"La résolution DNS a échoué pour {len(dns_domains)} domaines. "
                           "Aucune fiche n’a pu être vérifiée dans le périmètre. "
                           "Le nombre de logements disponibles reste inconnu.")

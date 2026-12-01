@@ -37,3 +37,6 @@ else
 fi
 
 printf 'Ouvrir le dossier : open "%s"\n' "$destination"
+if [ "$#" -eq 0 ] && [ -t 0 ] && [ -x "$destination/Radar.command" ]; then
+    exec "$destination/Radar.command"
+fi

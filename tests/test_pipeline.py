@@ -216,6 +216,7 @@ class TestRentalPipeline(unittest.TestCase):
         stats, rows = probe(hits=[], warnings=alerts)
         self.assertEqual((stats["verified"], stats["status"], rows), (0, "failed", []))
         self.assertIn("DNS a échoué pour 2 domaines", stats["error"])
+        self.assertEqual(stats["networkIssue"], "dns")
         self.assertIn("reste inconnu", stats["error"])
         stats, _ = probe(hits=[], warnings=alerts[:2])
         self.assertNotIn("DNS", stats["error"])

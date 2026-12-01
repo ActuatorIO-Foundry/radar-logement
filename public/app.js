@@ -222,6 +222,34 @@ function latestRuns() {
   return runs.sort((a, b) => (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0));
 }
 const activeRun = () => latestRuns().find((run) => activeStatus(run.status));
+function hasDnsFailure(run) {
+  if (!run || !['failed', 'partial'].includes(run.status) || run.stats?.verified !== 0) return false;
+  return run.stats.networkIssue === 'dns' ||
+    [run.error, run.stats.error].some(value => plain(value).startsWith('La résolution DNS a échoué pour '));
+}
+function networkHelp(run) {
+  if (!hasDnsFailure(run)) return '';
+  const warning = list(run.stats.warnings).map(plain).find(value => value.includes('Résolution DNS impossible pour '));
+  const catalogue = warning?.match(/(https:\/\/[^\s]+) : Résolution DNS impossible pour /)?.[1];
+  const site = webUrl(catalogue);
+  const macLauncher = ui.data?.recovery?.macLauncher === '/api/recovery/macos.zip';
+  return '<section class="network-help" aria-label="Diagnostic réseau de la dernière recherche">' +
+    '<h2>Les sites des agences sont injoignables depuis le radar</h2>' +
+    '<p>La résolution DNS a échoué lors de la dernière recherche. Aucune fiche n’a été vérifiée. Le nombre de logements disponibles reste inconnu.</p>' +
+    (macLauncher ? '<a class="secondary" href="/api/recovery/macos.zip" download>Télécharger le lanceur Mac</a>' +
+      '<p>Décompressez le fichier, puis double-cliquez sur le lanceur dans le Finder. Gardez Terminal ouvert et lancez une recherche dans la veille.</p>' : '') +
+    '<details><summary>Comment rétablir la collecte</summary><ol><li>' +
+    (site ? 'Sur l’ordinateur qui exécute le radar, ouvrez le <a href="' + safe(site) +
+      '" target="_blank" rel="noopener noreferrer">catalogue de ' + safe(new URL(site).hostname) + '</a> dans le navigateur.' :
+      'Sur l’ordinateur qui exécute le radar, ouvrez un des sites d’agence indiqués dans le journal.') +
+    ' Si le site est aussi inaccessible, vérifiez la connexion et les réglages DNS de cet ordinateur.</li>' +
+    (macLauncher ? '<li>Si le site s’ouvre et que le radar tourne dans une prévisualisation, utilisez le lanceur Mac ci-dessus pour reprendre la collecte depuis Terminal.</li>' :
+    '<li>Si le site s’ouvre et que le radar tourne dans une prévisualisation, arrêtez le processus qui héberge le radar. ' +
+    'Fermer son onglet laisse ce processus actif.</li>' +
+    '<li>Dans le dossier du projet, lancez <code>./Radar.command</code> depuis Terminal sur Mac, ' +
+    '<code>Lancer-Radar.cmd</code> sous Windows ou <code>python3 server.py --open</code> sous Linux. ' +
+    'Gardez le terminal ouvert, puis lancez une recherche depuis la veille.</li>') + '</ol></details></section>';
+}
 const announce = (message) => {
   $('#announcer').textContent = message;
 };
@@ -286,11 +314,10 @@ async function poll(id) {
     ui.error = '';
     ui.localRun = { ...latestRuns().find((r) => r.id === id), ...run, id };
     if (!activeStatus(run.status)) {
-      ui.message =
-        run.status === 'completed'
+      ui.message = hasDnsFailure(run) ? '' : run.status === 'completed'
           ? 'Recherche terminée. Les résultats ont été actualisés.'
           : 'Recherche clôturée. Le journal détaille les étapes et les éventuelles erreurs.';
-      announce(ui.message);
+      announce(ui.message || 'Recherche interrompue par une erreur DNS. Ouvrez le diagnostic réseau pour reprendre la collecte.');
       if (!(await refresh())) render();
       return;
     }
@@ -646,17 +673,20 @@ function paintResults() {
   const slice = rows.slice((f.page - 1) * resultSize, f.page * resultSize);
   if (!count) {
     const archived = origin === 'baseline',
-      filtered = total > 0;
+      filtered = total > 0,
+      dnsFailure = !archived && hasDnsFailure(latestRuns()[0]);
     const heading = filtered
       ? 'Aucune annonce pour ces filtres'
       : archived
         ? 'Aucun dossier initial chargé'
-        : 'Aucune annonce issue des recherches';
+        : dnsFailure ? 'Collecte interrompue' : 'Aucune annonce issue des recherches';
     const body = filtered
       ? 'Élargissez le budget, le stationnement ou le statut pour revoir les annonces de cette vue.'
       : archived
         ? 'Le dossier historique est vide.'
-        : 'Ajoutez vos communes et choisissez vos critères dans le profil avant la première recherche.';
+        : dnsFailure ? 'Vous pouvez ajouter une annonce manuellement pendant l’interruption.' :
+          list(ui.data.settings?.communes).length ? 'Le journal détaille les sources consultées et le bilan de la recherche.' :
+            'Ajoutez vos communes et choisissez vos critères dans le profil avant la première recherche.';
     el.innerHTML =
       '<div class="empty"><span class="empty-ico">' +
       icon('home') +
@@ -667,6 +697,8 @@ function paintResults() {
       '</p>' +
       (filtered
         ? '<button class="secondary" data-action="reset" type="button">Réinitialiser les filtres</button>'
+        : !archived && (dnsFailure || list(ui.data.settings?.communes).length)
+          ? '<a class="link" href="#journal">Consulter le journal ' + icon('arrow') + '</a>'
         : !archived
           ? '<a class="link" href="#reglages">Configurer mon profil ' + icon('arrow') + '</a>'
           : '') +
@@ -723,6 +755,7 @@ function dashboard() {
         ' par mois.',
       runButton(),
     ) +
+    networkHelp(latestRuns()[0]) +
     '<div class="metric-grid">' +
     metric('Annonces à étudier', open.length) +
     metric('À contacter', open.filter((r) => r.status === 'candidate').length) +
@@ -819,7 +852,7 @@ function journal() {
             '><summary><div><strong>' +
             safe(time) +
             '</strong><span class="summary-extra">' +
-            safe(figures.length ? figures.join(' · ') : 'Bilan en attente') +
+            safe(hasDnsFailure(run) ? 'DNS en échec · aucune fiche vérifiée' : figures.length ? figures.join(' · ') : 'Bilan en attente') +
             '</span></div><div class="btns">' +
             chip(run.status, 'run') +
             '<span class="caret">' +
@@ -846,7 +879,8 @@ function journal() {
                   .join('') +
                 '</ol>'
               : '<p class="hint">Aucune étape détaillée reçue pour cette recherche.</p>') +
-            (error ? '<div class="err">' + safe(error) + '</div>' : '') +
+            (error && !stages.some(stage => descriptive(stage.detail) === error)
+              ? '<div class="err">' + safe(error) + '</div>' : '') +
             (warnings.length
               ? '<details class="source-observations"><summary>' +
                 warnings.length +
@@ -869,6 +903,7 @@ function journal() {
       'Horaires affichés à l’heure de Paris. Ouvrez une recherche pour consulter ses étapes.',
       runButton(),
     ) +
+    networkHelp(runs[0]) +
     '<section class="panel"><div class="panel-head"><h2>Historique</h2><span class="hint">' +
     runs.length +
     ' recherche' +
@@ -962,6 +997,7 @@ function settings() {
     '<label class="form-field"><span>' + label + '</span><select id="' + id + '" data-criterion="' + id +
     '">' + options(choices, c[id] ?? '') + '</select></label>';
   return header('Paramètres de recherche', 'Mon profil', 'Choisissez les communes à explorer et les critères de classement de vos annonces.') +
+    networkHelp(latestRuns()[0]) +
     '<form id="settings-form" class="panel"><div class="form-section first-section"><h2>Communes suivies</h2>' +
     '<label class="form-field"><span>Une commune par ligne ou séparée par une virgule</span>' +
     '<textarea id="towns" name="towns" rows="2" placeholder="Par exemple : Rennes, Cesson-Sévigné" required>' +
