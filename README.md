@@ -1,0 +1,74 @@
+# Radar Logement
+
+Un assistant de recherche locative qui tourne sur votre ordinateur. Choisissez vos communes et vos critères, rassemblez les annonces, comparez les logements et gardez une trace de vos visites. Le code est sous licence MIT. L’application fonctionne sans compte, sans clé d’IA et sans abonnement.
+
+## Démarrer
+
+Prérequis pour le lancement natif : **Python 3.10 ou plus récent**. La bibliothèque standard suffit.
+
+```sh
+git clone https://github.com/ActuatorIO-Foundry/radar-logement.git
+cd radar-logement
+python3 server.py --open
+```
+
+Sous macOS, **Radar.command** ouvre aussi l’application par double-clic. Sous Windows, utilisez **Lancer-Radar.cmd** ou `py -3 server.py --open`. Gardez le terminal ouvert. L’adresse par défaut est [127.0.0.1:8766](http://127.0.0.1:8766/).
+
+## De la première annonce à la visite
+
+1. **Définissez votre profil.** Dans les réglages, ajoutez une ou plusieurs communes françaises. Indiquez votre budget cible, votre plafond et les caractéristiques indispensables. Une nouvelle installation commence avec un registre vide.
+2. **Lancez une recherche ou ajoutez une fiche.** Le radar parcourt les catalogues configurés et vérifie les fiches accessibles. Vous pouvez aussi saisir les informations d’une annonce que vous avez trouvée vous-même. Une saisie personnelle garde sa provenance.
+3. **Vérifiez les écarts.** Chaque fiche indique les exigences satisfaites, les incompatibilités et les informations à demander. Le radar distingue un loyer hors charges d’un total charges comprises. Une donnée absente reste à confirmer.
+4. **Comparez et organisez les visites.** Placez deux ou trois biens côte à côte. Enregistrez une date, une note et l’étape de chaque dossier. Le suivi reste sur votre machine. L’export CSV porte sur les résultats filtrés et omet vos notes personnelles.
+
+| Votre choix | Paramètres disponibles |
+|---|---|
+| Budget et surface | Budget cible mensuel, plafond exploratoire, surface minimale, nombre minimal de chambres |
+| Logement | Rez-de-chaussée accepté, étage préféré ou obligatoire, meublé ou vide, location longue durée |
+| Accès et confort | Type de stationnement exigé, ascenseur à partir d’un étage choisi, classe DPE maximale |
+| Préférences | Balcon, terrasse, fibre, lave-vaisselle, réfrigérateur, four, plaques, climatisation, cave, calme déclaré |
+
+La notation explique l’adéquation aux critères. La confiance dépend des informations dont dispose la fiche. Une cuisine « aménagée » ne suffit pas pour compter un lave-vaisselle, et une place collective ne garantit pas un box privatif.
+
+## Sources et couverture
+
+Les sources actives sont déclarées dans [radar/sources.py](radar/sources.py). Des catalogues d’agences locales couvrent notamment le Var. Les connecteurs nationaux utilisent les communes choisies. La lisibilité des pages, les restrictions des éditeurs et les limites de parcours font varier le nombre de résultats. L’ajout manuel reste disponible pour chaque commune.
+
+Le journal distingue une page publiée, un retrait signalé et une vérification impossible. La disponibilité se confirme auprès du bailleur. Un blocage du site ou une panne DNS peut produire zéro fiche vérifiée. Le radar conserve les diagnostics et les informations déjà enregistrées. Les recherches sont lancées à la demande. Les candidatures et prises de contact restent à votre initiative.
+
+## Stockage et intégration
+
+Les recherches sont persistées en SQLite. Le suivi personnel est conservé dans une base de données distincte. L’emplacement s’affiche dans le terminal au démarrage. Pour le changer, renseignez `RADAR_DATA_DIR`. Pour une installation portable, créez le dossier `.local/data` dans le dépôt avant de lancer le serveur. Pour sauvegarder l’installation, arrêtez le service et copiez le dossier de données entier.
+
+| Interface HTTP | Usage |
+|---|---|
+| `GET /health` | Disponibilité du processus et version |
+| `GET /api/metrics` | Indicateurs et dernière recherche pour un dashboard |
+| `POST /api/runs` avec `{}` | Lancement d’une recherche, réponse 202 ou 409 lorsqu’une recherche est active |
+| `GET /api/runs/{id}` | Progression, diagnostics et résultat |
+| `GET /api/state` | Annonces, suivi local, réglages et recherches récentes |
+| `GET` ou `PUT /api/settings` | Lecture ou enregistrement du profil |
+| `POST /api/listings/manual` | Ajout manuel d’un logement |
+| `PUT /api/listings/{id}/followup` | Étape du dossier, note et date de visite |
+
+Pour relier une installation de **Scope** équipée du connecteur Radar logement, ouvrez **Administration → Connexion au radar logement** dans votre espace. Côté serveur Scope, renseignez `LOGEMENT_RADAR_WORKSPACE_ID` avec l’identifiant affiché et `LOGEMENT_RADAR_URL=http://127.0.0.1:8766` si les deux services tournent sur le même hôte. Si le radar utilise un jeton, renseignez aussi `LOGEMENT_RADAR_TOKEN` côté Scope. Redémarrez Scope, puis ouvrez **Radar logement**. Une installation existante peut continuer à fonctionner séparément sur le port 8765.
+
+## Docker
+
+Depuis le dépôt, créez un fichier local `.env` contenant un `RADAR_TOKEN` aléatoire d’au moins 24 caractères. Pour en générer un, utilisez `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`. Puis exécutez :
+
+```sh
+docker compose up --build -d
+```
+
+Le port publié est limité à la machine locale, les données sont conservées dans le volume `radar_data`. Vous pouvez choisir le port hôte avec `RADAR_PORT`. Si vous déployez le service à distance, conservez le jeton côté serveur et utilisez une connexion HTTPS privée. L’API accepte l’en-tête `Authorization: Bearer <jeton>`.
+
+## Contribuer
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+Pour proposer une source, indiquez un catalogue public de locations, son périmètre et des exemples de formats de page. Les connecteurs doivent respecter les règles d’accès et distinguer un refus de lecture d’une annonce retirée. Utilisez des exemples fictifs pour les tests. La licence s’applique au code de ce dépôt. Les annonces et photographies restent soumises aux conditions de leurs éditeurs.
+
+[Licence MIT](LICENSE) · [Historique des versions](CHANGELOG.md)

@@ -1,0 +1,11 @@
+**
+!server.py
+!radar/
+!radar/**
+!public/
+!public/**
+**/__pycache__/
+**/*.pyc
+**/*.sqlite3*
+**/.env*
+**/.DS_Store

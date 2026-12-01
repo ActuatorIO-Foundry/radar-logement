@@ -1,0 +1,19 @@
+services:
+  radar:
+    build: .
+    environment:
+      RADAR_DATA_DIR: /var/lib/radar
+      RADAR_TOKEN: ${RADAR_TOKEN:?Définis RADAR_TOKEN avant de démarrer le service}
+    ports:
+      - "127.0.0.1:${RADAR_PORT:-8766}:8766"
+    volumes:
+      - radar_data:/var/lib/radar
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8766/health', timeout=3); assert json.load(r)['status'] == 'ok'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+volumes:
+  radar_data:
