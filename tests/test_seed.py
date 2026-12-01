@@ -33,7 +33,10 @@ class SettingsTests(unittest.TestCase):
         listing = dict(id="sample", origin="baseline", firstSeenAt="2024-01-02", seenAt="2024-01-05")
         self.store.save_listing(listing)
         migrated = Store(self.directory, [], default_settings())
-        self.assertEqual(migrated.settings(), {**old, "criteria": preferences.defaults()})
+        converted = migrated.settings()
+        (anchor,) = converted.pop('geoAreas')
+        self.assertEqual((anchor['code'], anchor['radiusKm']), ('35238', 0))
+        self.assertEqual(converted, {**old, "criteria": preferences.defaults()})
         self.assertEqual(migrated.listings(), [listing])
         self.assertEqual(migrated.baseline_date(), "2024-01-02")
 

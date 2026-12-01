@@ -8,7 +8,10 @@ from copy import deepcopy
 from datetime import date, datetime, timezone
 from pathlib import Path
 from . import __version__, preferences
-from .sources import CITY_GROUP, CUSTOM_ZONE, city_name, fold
+from . import localities
+from .sources import CUSTOM_ZONE, city_name, fold, regional_group, town_code, town_label
+
+CATALOGUE_TOWNS_PER_ZONE = 16
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -17,20 +20,65 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
 
-def _set_communes(settings, values):
-    if not isinstance(values, list) or not values or len(values) > 250:
-        raise ValueError('Choisis entre 1 et 250 communes.')
-    zones = settings['zones']
-    existing = {fold(city): city for group in zones.values() for city in group}
-    chosen = {}
-    for value in values:
-        city = city_name(value)
-        key = fold(city)
-        if key not in existing:
-            zones.setdefault(CITY_GROUP.get(key, CUSTOM_ZONE), []).append(city)
-            existing[key] = city
-        chosen[key] = existing[key]
-    settings['communes'] = list(chosen.values())
+def _legacy_areas(names):
+    if not isinstance(names, list) or len(names) > 250:
+        raise ValueError('Choisis au maximum 250 communes.')
+    return [{'name': city_name(name), 'radiusKm': 0} for name in names]
+
+
+def _set_areas(settings, areas):
+    if not isinstance(areas, list) or len(areas) > 250:
+        raise ValueError('Choisis au maximum 250 communes de départ.')
+    anchors = {}
+    for area in areas:
+        if not isinstance(area, dict):
+            raise ValueError('Zone géographique incorrecte.')
+        radius = area.get('radiusKm', 0)
+        if type(radius) is not int or not 0 <= radius <= 50:
+            raise ValueError('Le rayon doit être un nombre entier entre 0 et 50 km.')
+        if 'code' in area:
+            if not isinstance(area['code'], str):
+                raise ValueError('Code INSEE invalide.')
+            place = localities.get(area['code'])
+            if not place:
+                raise ValueError('Code INSEE inconnu.')
+            name = place['name']
+        else:
+            if radius:
+                raise ValueError('Choisis une commune du référentiel pour utiliser un rayon.')
+            name = city_name(area.get('name'))
+            code = town_code(name)
+            if code:
+                place = localities.get(code)
+            else:
+                places = localities.by_name(name)
+                place = places[0] if len(places) == 1 else None
+        key = ('code', place['code']) if place else ('name', fold(name))
+        if key in anchors and anchors[key]['radiusKm'] >= radius:
+            continue
+        anchor = {'name': name, 'radiusKm': radius}
+        if place:
+            anchor.update({k: place[k] for k in ('code', 'name', 'department', 'postcodes')})
+        anchors[key] = anchor
+    resolved_names = {fold(item['name']) for item in anchors.values() if 'code' in item}
+    for name in resolved_names:
+        anchors.pop(('name', name), None)
+    towns = {}
+    # Put explicit centres first, then add all distinct neighbours to the effective scope.
+    for item in anchors.values():
+        label = town_label(item) if 'code' in item else item['name']
+        towns[fold(label)] = label
+    for item in anchors.values():
+        if item['radiusKm']:
+            for place in localities.within(item['code'], item['radiusKm']):
+                label = town_label(place)
+                towns.setdefault(fold(label), label)
+    previous_groups = {fold(city): group for group, cities in settings['zones'].items() for city in cities}
+    zones = {}
+    for key, city in towns.items():
+        group = previous_groups.get(key) or regional_group(city) or CUSTOM_ZONE
+        zones.setdefault(group, []).append(city)
+    settings.update(geoAreas=list(anchors.values()), communes=list(towns.values()), zones=zones)
 
 
 def _refresh_profile(row, settings):
@@ -88,10 +136,13 @@ class Store:
                 db.executemany('INSERT OR IGNORE INTO listings VALUES (?,?)', [(r['id'], encode(r)) for r in baseline])
                 db.execute('INSERT INTO meta VALUES (?,?)', ('seed', encode(True)))
             stored = db.execute("SELECT payload FROM meta WHERE key='settings'").fetchone()
-            settings = {**deepcopy(defaults), **(json.loads(stored[0]) if stored else {})}
+            existing = json.loads(stored[0]) if stored else {}
+            if stored and 'criteria' not in existing:
+                existing['criteria'] = preferences.defaults()
+            settings = {**deepcopy(defaults), **existing}
             settings['criteria'] = preferences.validate(settings.get('criteria', preferences.defaults()))
-            if settings.get('communes'):
-                _set_communes(settings, settings['communes'])
+            if 'geoAreas' not in existing:
+                _set_areas(settings, _legacy_areas(settings.get('communes', [])))
             db.execute("INSERT INTO meta VALUES ('settings',?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (encode(settings),))
 
     @contextmanager
@@ -108,7 +159,7 @@ class Store:
             return json.loads(db.execute("SELECT payload FROM meta WHERE key='settings'").fetchone()[0])
 
     def update_settings(self, data):
-        if not isinstance(data, dict) or set(data) - {'budgetTarget', 'budgetMax', 'communes', 'criteria'}:
+        if not isinstance(data, dict) or set(data) - {'budgetTarget', 'budgetMax', 'communes', 'geoAreas', 'criteria'}:
             raise ValueError('Paramètre de recherche inconnu.')
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -117,8 +168,12 @@ class Store:
                 if not isinstance(data['criteria'], dict):
                     raise ValueError('Le profil de critères doit être un objet.')
                 settings['criteria'] = preferences.validate({**settings['criteria'], **data['criteria']})
-            if 'communes' in data:
-                _set_communes(settings, data['communes'])
+            if 'geoAreas' in data:
+                _set_areas(settings, data['geoAreas'])
+            elif 'communes' in data and data['communes'] != settings.get('communes'):
+                if not data['communes']:
+                    raise ValueError('Choisis au moins une commune.')
+                _set_areas(settings, _legacy_areas(data['communes']))
             for name in ('budgetTarget', 'budgetMax'):
                 if name in data:
                     settings[name] = data[name]
@@ -187,7 +242,23 @@ class Store:
             settings = json.loads(db.execute("SELECT payload FROM meta WHERE key='settings'").fetchone()[0])
             if not settings.get('communes'):
                 raise ValueError('Choisissez au moins une commune dans les paramètres avant de lancer une recherche.')
-            item = dict(id=uuid.uuid4().hex, status='queued', startedAt=now(), finishedAt=None, settings=settings, stages=[], events=[], stats={}, error=None)
+            rotation = db.execute("SELECT payload FROM meta WHERE key='catalogueOffsets'").fetchone()
+            offsets = json.loads(rotation[0]) if rotation else {}
+            next_offsets = {}
+            count = 0
+            for group, cities in settings['zones'].items():
+                if len(cities) > CATALOGUE_TOWNS_PER_ZONE:
+                    first = offsets.get(group, 0) % len(cities)
+                    settings['zones'][group] = (cities[first:] + cities[:first])[:CATALOGUE_TOWNS_PER_ZONE]
+                    next_offsets[group] = (first + CATALOGUE_TOWNS_PER_ZONE) % len(cities)
+                count += len(settings['zones'][group])
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('catalogueOffsets',?)", (encode(next_offsets),))
+            events = []
+            if next_offsets:
+                detail = (f"Catalogues programmés pour {count} des {len(settings['communes'])} communes. "
+                          "Les communes suivantes seront programmées aux recherches ultérieures.")
+                events.append(dict(name='Périmètre', status='warning', detail=detail, at=now()))
+            item = dict(id=uuid.uuid4().hex, status='queued', startedAt=now(), finishedAt=None, settings=settings, stages=list(events), events=events, stats={}, error=None)
             db.execute('INSERT INTO runs VALUES (?,?,?)', (item['id'], item['status'], encode(item)))
             return item
 

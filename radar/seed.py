@@ -14,5 +14,5 @@ def default_settings():
         'budgetMax': 850,
         'communes': [],
         'zones': {},
-        'criteria': preferences.defaults(),
+        'criteria': {**preferences.defaults(), 'minBedrooms': 0, 'groundFloor': 'allow'},
     }

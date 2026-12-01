@@ -7,13 +7,14 @@ import re
 from urllib.parse import urlsplit
 
 from . import pipeline
+from .preferences import AMENITY_LABELS, PROPERTY_TYPES
 from .sources import city_name
 from .store import encode, now
 
 GARAGE_MEASURES = {"garageLength": "la longueur intérieure du garage",
                   "garageWidth": "la largeur intérieure du garage",
                   "garageDoorWidth": "la largeur utile de la porte du garage"}
-FIELDS = {"title", "city", "url", "price", "priceBasis", "area", "bedrooms", "floor",
+FIELDS = {"title", "city", "url", "price", "priceBasis", "area", "bedrooms", "floor", "propertyType", "rooms", "amenities",
           "garage", "lease", "text", "dpe", "furnishing", "elevator", *GARAGE_MEASURES}
 
 
@@ -88,6 +89,11 @@ def _listing(payload):
     elevator = payload.get("elevator")
     if elevator is not None and type(elevator) is not bool:
         raise ValueError("Vérifie le champ ascenseur.")
+    amenities = payload.get("amenities", {})
+    if not isinstance(amenities, dict) or any(
+        name not in AMENITY_LABELS or type(value) is not bool for name, value in amenities.items()
+    ):
+        raise ValueError("Vérifie les équipements renseignés.")
     lease = _choice(payload, "lease", ("longTerm", "seasonal"))
     date = now()
     row = {
@@ -96,6 +102,9 @@ def _listing(payload):
         "verification": "manual", "verificationNote": "Saisie personnelle. Publication et disponibilité à confirmer.",
         "firstSeenAt": date, "addedAt": date, "notes": text, "listedPrice": price,
         "price": price if basis == "CC" else None, "priceBasis": basis,
+        "propertyType": _choice(payload, "propertyType", PROPERTY_TYPES),
+        "rooms": _number(payload, "rooms", "les pièces principales", minimum=1, maximum=100, integer=True),
+        "amenities": amenities,
         "area": _number(payload, "area", "la surface", minimum=0.01),
         "bedrooms": _number(payload, "bedrooms", "les chambres", minimum=0, integer=True),
         "floor": _number(payload, "floor", "l’étage", integer=True),

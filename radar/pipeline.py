@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from . import preferences
-from .discover import inspect_listing
+from .discover import discover, inspect_listing
 from .public_http import DNS_FAILURE
 from .sources import fold as fold_text, selected_city
 from .store import now
@@ -140,6 +140,7 @@ def text_facts(row):
 def fresh_facts(row):
     facts = preferences.facts_from_text("\n".join(str(row.get(k) or "") for k in ("title", "text")))
     facts.update(text_facts(row))
+    facts.update(preferences.layout_fields(row))
     amenities = row.get("amenities")
     if isinstance(amenities, dict):
         facts["amenities"].update({key: value for key, value in amenities.items()
@@ -203,7 +204,8 @@ def assess_listing(row, settings):
         extra = row.get("garageExtra")
         total = round(total + extra, 2) if numeric(extra) and extra >= 0 else None
     prices = dict(price=total, listedPrice=listed, priceBasis=basis)
-    match = preferences.evaluate({**row, **prices}, settings)
+    layout = preferences.layout_fields(row)
+    match = preferences.evaluate({**row, **layout, **prices}, settings)
     budget = match["budget"]
     requirements = match["requirementCount"]
     wanted = len(match["preferences"])
@@ -238,7 +240,7 @@ def assess_listing(row, settings):
         status, confidence = "unavailable", "low"
     elif row.get("origin") == "live" and row.get("verification") in ("unverified", "blocked"):
         status, confidence = "review", "low"
-    return dict(**prices, match=match, status=status, score=sum(v["points"] for v in details.values()),
+    return dict(**prices, **layout, match=match, status=status, score=sum(v["points"] for v in details.values()),
                 scoreDetails=details, scoreWeights={k: v["max"] for k, v in details.items()},
                 scoreBreakdown={k: v["points"] for k, v in details.items()}, scoreMode="profile",
                 confidence=confidence)
@@ -326,7 +328,7 @@ def changed(old, updated, outcome):
         return True
     for field in ("listedPrice", "priceBasis", "garageExtra", "garage", "area", "bedrooms", "floor",
                   "parkingIncluded", "furnishing", "elevator", "amenities", "longTerm", "seasonal", "dpe",
-                  "garageLength", "garageWidth", "garageDoorWidth"):
+                  "garageLength", "garageWidth", "garageDoorWidth", "rooms", "propertyType"):
         before, after = old.get(field), updated.get(field)
         if field == "floor" and isinstance(before, str):
             match = re.fullmatch(r"(\d+)(?:er|e|eme)?(?:/\d+)?", fold(before).replace(" ", "/"))
@@ -360,7 +362,11 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
     def find(zone, cities):
         stage = "Recherche " + zone
         emit(stage, "running", ", ".join(cities))
-        return discover_fn(zone, cities, lambda detail: emit(stage, "running", str(detail)))
+        def progress(detail):
+            emit(stage, "running", str(detail))
+        if discover_fn is discover:
+            return discover_fn(zone, cities, progress, property_type=settings.get("criteria", {}).get("propertyType", "any"))
+        return discover_fn(zone, cities, progress)
     gathered = {}
     with ThreadPoolExecutor(max_workers=min(3, len(zones))) as workers:
         futures = {workers.submit(find, zone, cities): zone for zone, cities in zones.items()}

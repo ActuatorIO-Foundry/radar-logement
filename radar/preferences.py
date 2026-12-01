@@ -5,15 +5,16 @@ import math
 import re
 import unicodedata
 
-from .sources import selected_city, fold
+from .sources import city_match, fold
 
 
 AMENITY_LABELS = {
     "balcony": "Balcon", "terrace": "Terrasse", "fiber": "Fibre optique",
     "dishwasher": "Lave-vaisselle", "fridge": "Réfrigérateur", "oven": "Four",
     "hob": "Plaques de cuisson", "airConditioning": "Climatisation", "cellar": "Cave",
-    "quiet": "Environnement calme",
+    "quiet": "Environnement calme", "privateGarden": "Jardin privatif", "bikeStorage": "Local à vélos",
 }
+PROPERTY_TYPES = {"apartment": "Appartement", "house": "Maison"}
 FURNISHINGS = {"unfurnished": "non meublé", "furnished": "meublé"}
 GARAGE_DIMENSIONS = (
     ("minGarageLength", "garageLength", "Longueur intérieure du garage"),
@@ -25,7 +26,8 @@ PARKING = {"space": "place de stationnement", "garage": "garage", "closed": "box
 
 def defaults():
     """Un nouveau profil indépendant à chaque appel."""
-    return dict(minBedrooms=2, minArea=None, groundFloor="exclude", furnishing="any",
+    return dict(propertyType="any", minRooms=None, maxRooms=None,
+                minBedrooms=2, minArea=None, groundFloor="exclude", furnishing="any",
                 parking="any", minGarageLength=None, minGarageWidth=None, minGarageDoorWidth=None,
                 maxDpe=None, elevatorFromFloor=None, amenities=[], longTerm=True)
 
@@ -37,6 +39,14 @@ def validate(criteria):
     if criteria.keys() - result.keys():
         raise ValueError("Critère de recherche inconnu.")
     result.update(criteria)
+    if result["propertyType"] not in ("any", *PROPERTY_TYPES):
+        raise ValueError("Le type de bien doit être appartement, maison ou indifférent.")
+    for key in ("minRooms", "maxRooms"):
+        value = result[key]
+        if value is not None and (type(value) is not int or not 1 <= value <= 100):
+            raise ValueError("Le nombre de pièces doit être un entier entre 1 et 100.")
+    if result["minRooms"] and result["maxRooms"] and result["minRooms"] > result["maxRooms"]:
+        raise ValueError("Le nombre maximal de pièces doit être au moins égal au minimum.")
     for key, label, minimum in (("minBedrooms", "Nombre de chambres", 0), ("minArea", "Surface", 1),
                                 ("elevatorFromFloor", "Étage à partir duquel l’ascenseur est requis", 1)):
         value = result[key]
@@ -74,6 +84,8 @@ _FEATURES = {
     "airConditioning": r"climatisation|climatise(?:e|es|s)?", "cellar": r"caves?",
     "quiet": r"au calme|(?:rue|quartier|residence|environnement|secteur|appartement|logement) (?:tres )?calme",
     "elevator": r"ascenseurs?",
+    "privateGarden": r"jardin (?:privatif|prive|a (?:usage|jouissance) (?:privatif|privee?|exclusi(?:f|ve)))",
+    "bikeStorage": r"local (?:a |pour (?:les )?)?velos?",
 }
 _NEGATIVE_BEFORE = re.compile(
     r"\b(?:sans|ni|aucune?|pas|absence d[e]?|depourvu[e]? d[e]?|pas d[e]?|non equipe[e]? d[e]?)"
@@ -96,6 +108,33 @@ def _normalized(text):
     return re.sub(r"[\t ]+", " ", re.sub(r"[-‐‑–—'’]", " ", text))
 
 
+def layout_fields(row):
+    """Read the advertised dwelling, not a building, neighbouring lot or search filter."""
+    headline = str(row.get("title") or "").split("|", 1)[0]
+    title = _normalized(headline).strip()
+    subject = re.match(
+        r"^(?:(?:location|louer|a louer|en location|bel|belle|beau|joli[e]?|un[e]?|de|d)\b[\s:]+)*"
+        r"(appartement|studio|maison|villa)\b", title)
+    facts = {}
+    if subject and not re.match(r"\s+(?:de (?:retraite|sante|production)|des associations|photo(?:graphique)?|d enregistrement|ou (?:maison|appartement|villa))\b",
+                                title[subject.end():]):
+        facts["propertyType"] = "house" if subject[1] in ("maison", "villa") else "apartment"
+    # A range (T2/3), conversion or multiple dwellings is not a single room count.
+    identified = "propertyType" in facts or re.match(r"^(?:(?:location|a louer)\s+)?(?:[tf]\s*\d|\d+\s+pieces?\b)", title)
+    ambiguous = (re.search(r"\b(?:transformable|divisible|possibilite|ancien(?:nement)?|lot de|ensemble de)\b|\d\s+(?:a|ou)\s+\d", title)
+                 or re.search(r"\d\s*[/–-]\s*\d", headline))
+    if identified and not ambiguous:
+        counts = {int(t or n) for t, n in re.findall(r"\b[tf]\s*(\d{1,2})\b|\b(\d{1,2})\s+pieces?\b", title)}
+        if len(counts) == 1 and 0 not in counts:
+            facts["rooms"] = counts.pop()
+    if row.get("propertyType") in ("apartment", "house"):
+        facts["propertyType"] = row["propertyType"]
+    rooms = row.get("rooms")
+    if type(rooms) is int and 1 <= rooms <= 100:
+        facts["rooms"] = rooms
+    return facts
+
+
 def _presence(clause, match):
     before, after = clause[:match.start()], clause[match.end():]
     # Une mention optionnelle (ou une interrogation) ne prouve ni présence ni absence.
@@ -106,9 +145,9 @@ def _presence(clause, match):
     if re.search(r"\b(?:sans|pas de|aucune?) (?:balcon|terrasse|ascenseur|cave|four|climatisation|fibre|lave vaisselle) (?:et|ou) $", before):
         return False
     # Un point d'intérêt voisin, une terrasse de café ou une cave à vin ne décrivent pas le lot.
-    if re.search(r"\b(?:en face|a proximite|proche|voisin) (?:de |d |du |des |la |le |l |une? )*$", before):
+    if re.search(r"\b(?:en face|a proximite|proche|voisin|vue sur) (?:de |d |du |des |la |le |l |une? )*$", before):
         return None
-    if re.match(r"\s+(?:du (?:cafe|restaurant|voisin)|a vin|de (?:l immeuble voisin|l appartement voisin))\b", after):
+    if re.match(r"\s+(?:du (?:cafe|restaurant|voisin|quartier)|a vin|de (?:l immeuble voisin|l appartement voisin|la gare))\b", after):
         return None
     return True
 
@@ -227,8 +266,27 @@ def evaluate(fresh_listing, settings):
     chosen = {fold(city): city for city in settings.get("communes", [])}
     if chosen:
         city = row.get("city")
-        require(bool(selected_city(city, chosen)) if city else None, "Commune sélectionnée", city or "lieu à confirmer")
+        require(city_match(city, chosen), "Commune sélectionnée", city or "lieu à confirmer")
 
+    desired = criteria["propertyType"]
+    actual = row.get("propertyType")
+    if desired != "any":
+        require(actual == desired if actual in PROPERTY_TYPES else None, "Type de bien : " + PROPERTY_TYPES[desired],
+                PROPERTY_TYPES.get(actual, "à confirmer"))
+    minimum, maximum = criteria["minRooms"], criteria["maxRooms"]
+    if minimum is not None or maximum is not None:
+        rooms = row.get("rooms")
+        if minimum == maximum:
+            label = f"{minimum} pièce(s) principale(s)"
+        elif maximum is None:
+            label = f"Au moins {minimum} pièce(s) principale(s)"
+        elif minimum is None:
+            label = f"Au plus {maximum} pièce(s) principale(s)"
+        else:
+            label = f"De {minimum} à {maximum} pièces principales"
+        documented = type(rooms) is int and 1 <= rooms <= 100
+        require((minimum or 1) <= rooms <= (maximum or 100) if documented else None, label,
+                f"{rooms} annoncée(s)" if documented else "à confirmer")
     bedrooms, area, floor = row.get("bedrooms"), row.get("area"), row.get("floor")
     for value, threshold, label in ((bedrooms, criteria["minBedrooms"], "chambre(s)"),
                                     (area, criteria["minArea"], "m² habitables")):

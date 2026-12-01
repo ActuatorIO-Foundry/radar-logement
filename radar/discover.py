@@ -10,7 +10,8 @@ from html.parser import HTMLParser
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from .public_http import AccessError, read_page, safe_url
-from .sources import LOCALITIES, catalogues, city_name, fold, is_detail, publisher, selected_city
+from . import localities
+from .sources import LOCALITIES, catalogues, city_match, city_name, fold, is_detail, publisher, selected_city, town_label, town_name
 
 MAX_OFFERS = 27  # per zone, not per commune
 MAX_PER_CATALOGUE = 8
@@ -137,14 +138,16 @@ _DISTRICT_POSTCODES = {"paris": ("750", 20), "lyon": ("690", 9), "marseille": ("
 
 def find_city(text, communes=()):
     hay = " " + fold(text) + " "
-    labels = {**LOCALITIES, **{fold(c): c for c in communes}}
+    labels = {**LOCALITIES, **{fold(town_name(c)): town_name(c) for c in communes}}
     matches = {}
     for key, city in labels.items():
         if _DISTRICT_TEXT.fullmatch(key):
             continue
         offset = hay.find(f" {key} ")
         if offset >= 0 and not re.search(r"\b(?:proche|proximite|pres|portes|minutes?|km) (?:de|d|du)$", hay[:offset]):
-            matches[key] = city
+            # Only a postcode adjacent to this place is evidence of its identity.
+            postcode = re.search(rf"\b{re.escape(key)} (\d{{5}})\b|\b(\d{{5}}) {re.escape(key)}\b", hay)
+            matches[key] = _postcode_town(city, (postcode[1] or postcode[2]) if postcode else '')
     for match in _DISTRICT_TEXT.finditer(hay):
         try:
             district = city_name(f"{match[1]} {match[2]}")
@@ -163,6 +166,14 @@ def find_city(text, communes=()):
     return None
 
 
+def _postcode_town(city, postcode):
+    if postcode:
+        places = [place for place in localities.by_name(city) if postcode in place['postcodes']]
+        if len(places) == 1:
+            return town_label(places[0])
+    return city
+
+
 def _locality(address):
     if not isinstance(address, dict):
         return None
@@ -175,7 +186,7 @@ def _locality(address):
         prefix, maximum = _DISTRICT_POSTCODES[fold(city)]
         if re.fullmatch(prefix + r"\d{2}", code) and 1 <= int(code[-2:]) <= maximum:
             return f"{city.title()} {int(code[-2:])}"
-    return city
+    return _postcode_town(city, code)
 
 
 def _text_for(page):
@@ -276,16 +287,24 @@ def parse_listing(url, html, *, communes=()):
         return dict(row, reason="La destination n’est pas une fiche individuelle reconnue.")
     address = item.get("address")
     city = _locality(address)
-    if not city:
+    chosen = {fold(c): c for c in communes}
+    if not city or city_match(city, chosen) is None:
         # Descriptions often mention neighbouring towns and agency addresses.
         # Only titles, the detail path and a town next to its postcode locate a lot.
-        clues = (title.split("|")[0], meta_title.split("|")[0], unquote(urlsplit(url).path))
-        city = next((name for clue in clues if (name := find_city(clue, communes))), None)
-    if not city:
         nearby = re.findall(r"(?:[\wÀ-ÿ’'-]+[\s-]+){0,4}[\wÀ-ÿ’'-]+\s*[(-]?\s*\b\d{5}\b", body[:1500])
-        city = next((c for match in nearby if (c := find_city(match, communes))), None)
+        for clue in (title.split("|")[0], meta_title.split("|")[0], unquote(urlsplit(url).path), *nearby):
+            candidate = find_city(clue, communes)
+            if candidate and (not city or fold(town_name(candidate)) == fold(town_name(city))):
+                city = candidate
+                if city_match(city, chosen) is not None:
+                    break
     normalized = fold(text.replace("(s)", "s"))
     price, basis = _price(text, item, page, meta_title + " " + title)
+    dwelling_types = types(item)
+    house = bool(dwelling_types & {"house", "singlefamilyresidence"})
+    apartment = "apartment" in dwelling_types
+    property_type = ("house" if house else "apartment") if house != apartment else None
+    rooms = integer(item.get("numberOfRooms"))
     size = item.get("floorSize")
     metric = not isinstance(size, dict) or size.get("unitCode", "MTK") in ("MTK", "m²", "m2")
     area = number(size) if metric else None
@@ -312,7 +331,7 @@ def parse_listing(url, html, *, communes=()):
     outcome = "active" if is_rent and dwelling and evidence and len(body + description) > 45 else "unverified"
     if re.search(r"\b(?:a vendre|vente)\b", fold(title + " " + meta_title)):
         outcome = "unverified"
-    return dict(row, city=city, price=price, price_basis=basis, area=area, bedrooms=bedrooms, floor=floor,
+    return dict(row, city=city, propertyType=property_type, rooms=rooms, price=price, price_basis=basis, area=area, bedrooms=bedrooms, floor=floor,
                 garage=_parking(normalized), title=title[:350], text=text[:5600], outcome=outcome,
                 reason="Fiche locative publiée ; disponibilité à confirmer." if outcome == "active" else "Données insuffisantes pour identifier une fiche locative publiée.")
 
@@ -370,12 +389,12 @@ def catalogue_links(url, page):
     return details, next_page
 
 
-def discover(zone: str, cities: list[str], log: callable) -> tuple[list[dict], list[str]]:
+def discover(zone: str, cities: list[str], log: callable, *, property_type="any") -> tuple[list[dict], list[str]]:
     """Network discovery only. No account, payment, notification or schedule is involved."""
     if not cities:
         return [], ["Aucune commune sélectionnée dans cette zone."]
     chosen = {fold(c): c for c in cities}
-    starts = catalogues(zone, cities)
+    starts = catalogues(zone, cities, property_type=property_type)
     if not starts:
         return [], ["Zone de recherche non reconnue."]
     warnings, results, pools = [], [], []
@@ -402,7 +421,7 @@ def discover(zone: str, cities: list[str], log: callable) -> tuple[list[dict], l
                 links, following = catalogue_links(reply.url, page)
                 for link, label in links:
                     town = find_city(unquote(urlsplit(link).path), cities) or find_city(label, cities)
-                    if town and not selected_city(town, chosen):
+                    if town and city_match(town, chosen) is False:
                         continue
                     if link not in queued:
                         candidates.append(link)
@@ -442,6 +461,8 @@ def discover(zone: str, cities: list[str], log: callable) -> tuple[list[dict], l
                 warnings.append(f"{url} : commune non vérifiée, fiche omise.")
                 continue
             selected = selected_city(row["city"], chosen)
+            if not selected and city_match(row["city"], chosen) is None:
+                warnings.append(f"{url} : commune homonyme sans code postal probant, fiche omise.")
             if selected and row["url"] not in seen:
                 seen.add(row["url"])
                 row["city"] = chosen.get(fold(row["city"]), row["city"])

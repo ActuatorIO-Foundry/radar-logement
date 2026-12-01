@@ -31,13 +31,59 @@ REGIONAL_GROUPS = {
 CITY_GROUP = {fold(city): zone for zone, cities in REGIONAL_GROUPS.items() for city in cities}
 CUSTOM_ZONE = "Autres communes"
 _DISTRICT = re.compile(r"(Paris|Lyon|Marseille)[ -]+(\d{1,2})(?:er|ère|e|ème)?(?: arrondissement)?", re.I)
+_QUALIFIED = re.compile(r"(.+) \(INSEE ([0-9A-Z]{5})\)$")
+
+
+def town_label(place):
+    """Keep distinct towns with the same name distinct throughout the existing text-based pipeline."""
+    from . import localities
+    name = place['name']
+    if len(localities.by_name(name)) > 1:
+        return f"{name} (INSEE {place['code']})"
+    return name
+
+
+def town_name(label):
+    match = _QUALIFIED.fullmatch(label)
+    return match[1] if match else label
+
+
+def town_code(label):
+    match = _QUALIFIED.fullmatch(label)
+    return match[2] if match else None
+
+
+def city_match(city, chosen):
+    """Three-valued geographic match: unknown when only an ambiguous town name is printed."""
+    if not city:
+        return None
+    if selected_city(city, chosen):
+        return True
+    key = fold(city)
+    if not town_code(city) and any(town_code(label) and fold(town_name(label)) == key for label in chosen.values()):
+        return None
+    return False
 
 
 def city_name(value):
     """Validate a place label before using it as text or constructing a catalogue slug."""
     if not isinstance(value, str) or not 1 <= len(value) <= 90:
         raise ValueError("Indique un nom de commune de 1 à 90 caractères.")
+    qualified = _QUALIFIED.fullmatch(value)
+    if qualified:
+        from . import localities
+        place = localities.get(qualified[2])
+        if place and fold(place['name']) == fold(qualified[1]):
+            return town_label(place)
+        raise ValueError("Nom et code INSEE incompatibles.")
     value = unicodedata.normalize("NFC", value.strip()).replace("‑", "-").replace("’", "'")
+    if '(' in value:
+        # A few current INSEE names contain an official parenthetical qualifier.
+        from . import localities
+        official = next((p['name'] for p in localities.by_name(value)
+                         if p['name'].replace("’", "'").casefold() == value.casefold()), None)
+        if official:
+            return official
     if not value or not all(c.isalpha() and "LATIN" in unicodedata.name(c, "") or c in " '-" for c in value):
         district = _DISTRICT.fullmatch(value)
         if district and 1 <= int(district[2]) <= {"paris": 20, "lyon": 9, "marseille": 16}[district[1].lower()]:
@@ -54,6 +100,8 @@ def selected_city(city, chosen):
     key = fold(city or "")
     if key in chosen:
         return chosen[key]
+    if city and _QUALIFIED.fullmatch(city):
+        return chosen.get(fold(town_name(city)))
     district = _DISTRICT.fullmatch(key)
     return chosen.get(district[1].lower()) if district else None
 
@@ -142,23 +190,38 @@ CATALOGUES = {
 }
 
 
-def catalogues(zone, cities):
+def catalogues(zone, cities, *, property_type="any"):
     # Origin selection is driven by actual towns, including in custom or migrated groups.
-    result = []
-    groups = dict.fromkeys(CITY_GROUP.get(fold(city)) for city in cities)
+    regional, national = [], []
+    # A homonymous town in another department should not trigger the Var agencies.
+    groups = dict.fromkeys(regional_group(city) for city in cities)
     for group in groups:
         if group:
-            result.extend(CATALOGUES[fold(group)])
+            regional.extend(CATALOGUES[fold(group)])
     for city in cities:
         try:
-            name = city_name(city)
+            name = town_name(city_name(city))
         except ValueError:
             continue
         district = _DISTRICT.fullmatch(name)
         slug = fold(district[1] if district else name).replace(" ", "-")
-        result.extend((
-            f"https://www.orpi.com/location-immobiliere-{slug}/louer-appartement/",
-            f"https://www.century21.fr/annonces/location-appartement/v-{slug}/",
-            f"https://www.orpi.com/location-immobiliere-{slug}/louer-maison/",
-        ))
+        if property_type != "house":
+            national.extend((f"https://www.orpi.com/location-immobiliere-{slug}/louer-appartement/",
+                             f"https://www.century21.fr/annonces/location-appartement/v-{slug}/"))
+        if property_type != "apartment":
+            national.append(f"https://www.orpi.com/location-immobiliere-{slug}/louer-maison/")
+        if property_type == "house":
+            national.append(f"https://www.century21.fr/annonces/location-maison/v-{slug}/")
+    # Consult house catalogues first when time is bounded and this is the requested dwelling.
+    if property_type == "house":
+        result = national + [url for url in regional if "appartement" not in url]
+    else:
+        result = regional + national
     return tuple(dict.fromkeys(result))
+
+
+def regional_group(city):
+    qualified = _QUALIFIED.fullmatch(city)
+    if qualified and not qualified[2].startswith('83'):
+        return None
+    return CITY_GROUP.get(fold(town_name(city)))
