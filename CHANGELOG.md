@@ -1,5 +1,11 @@
 # Historique des versions
 
+## 1.1.0 · 1er décembre 2026
+
+- Sélecteur de communes hors ligne avec codes postaux, départements et sélection multiple. Chaque commune de départ peut recevoir son propre rayon de 0 à 50 km. Les secteurs qui se recouvrent sont dédupliqués.
+- Recherche d’appartements et de maisons par nombre de pièces et de chambres, avec préférences pour un jardin privatif ou un local à vélos. Les nouvelles installations acceptent les studios et le rez-de-chaussée.
+- Collecte compatible avec un proxy HTTP configuré pour HTTPS, diagnostic des échecs DNS et reprise du profil depuis le Terminal sur Mac.
+
 ## 1.0.0 · 1er décembre 2026
 
 Première version autonome de Radar Logement.

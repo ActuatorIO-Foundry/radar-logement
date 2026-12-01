@@ -16,7 +16,7 @@ Sous macOS, **Radar.command** ouvre aussi l’application par double-clic. Sous 
 
 ## De la première annonce à la visite
 
-1. **Définissez votre profil.** Dans les réglages, ajoutez une ou plusieurs communes françaises. Indiquez votre budget cible, votre plafond et les caractéristiques indispensables. Une nouvelle installation commence avec un registre vide.
+1. **Définissez votre profil.** Dans les réglages, cherchez une commune par nom ou code postal, puis choisissez-la dans les suggestions. Le département permet de distinguer les homonymes. Gardez la commune seule ou ajoutez un rayon jusqu’à 50 km. Vous pouvez combiner plusieurs points de départ et consulter la liste des communes couvertes avant d’enregistrer.
 2. **Lancez une recherche ou ajoutez une fiche.** Le radar parcourt les catalogues configurés et vérifie les fiches accessibles. Vous pouvez aussi saisir les informations d’une annonce que vous avez trouvée vous-même. Une saisie personnelle garde sa provenance.
 3. **Vérifiez les écarts.** Chaque fiche indique les exigences satisfaites, les incompatibilités et les informations à demander. Le radar distingue un loyer hors charges d’un total charges comprises. Une donnée absente reste à confirmer.
 4. **Comparez et organisez les visites.** Placez deux ou trois biens côte à côte. Enregistrez une date, une note et l’étape de chaque dossier. Le suivi reste sur votre machine. L’export CSV porte sur les résultats filtrés et omet vos notes personnelles.
@@ -24,20 +24,26 @@ Sous macOS, **Radar.command** ouvre aussi l’application par double-clic. Sous 
 | Votre choix | Paramètres disponibles |
 |---|---|
 | Budget et surface | Budget cible mensuel, plafond exploratoire, surface minimale, nombre minimal de chambres |
-| Logement | Rez-de-chaussée accepté, étage préféré ou obligatoire, meublé ou vide exigé, vide préféré, location longue durée |
+| Logement | Appartement ou maison, nombre minimal et maximal de pièces principales, rez-de-chaussée accepté, étage préféré ou obligatoire, meublé ou vide exigé, vide préféré, location longue durée |
 | Accès et confort | Type de stationnement exigé, ascenseur à partir d’un étage choisi, classe DPE maximale |
 | Garage | Longueur intérieure, largeur intérieure et largeur de passage de la porte, avec un seuil réglable pour chaque mesure |
-| Préférences | Balcon, terrasse, fibre, lave-vaisselle, réfrigérateur, four, plaques, climatisation, cave, calme déclaré |
+| Préférences | Jardin privatif, local à vélos, balcon, terrasse, fibre, lave-vaisselle, réfrigérateur, four, plaques, climatisation, cave, calme déclaré |
 
 La notation explique l’adéquation aux critères. Modifier le profil reclasse aussi les fiches déjà enregistrées. Une cuisine « aménagée » ne suffit pas pour compter un lave-vaisselle. Si vous exigez des dimensions de garage, chaque mesure manquante apparaît comme une question à poser. La pente, le débattement de la portière et l’espace de manœuvre se vérifient en visite.
 
 ## Sources et couverture
+
+Le sélecteur fonctionne hors ligne avec le référentiel français de 2026. Le rayon est calculé entre les centres des communes. Pour chercher un studio, choisissez « Appartement », au maximum une pièce et zéro chambre minimum. Pour une maison familiale, choisissez « Maison » et réglez séparément les pièces, les chambres et le jardin privatif.
+
+Les grands périmètres sont explorés par rotation sur plusieurs recherches. Chaque exécution programme jusqu’à 16 communes par groupe pour la découverte des catalogues. Les limites de temps et de lecture des éditeurs peuvent réduire la couverture effective. [Provenance et licence ODbL des données géographiques](radar/data/README.md)
 
 Les sources actives sont déclarées dans [radar/sources.py](radar/sources.py). Des catalogues d’agences locales couvrent notamment le Var. Les connecteurs nationaux utilisent les communes choisies. La lisibilité des pages, les restrictions des éditeurs et les limites de parcours font varier le nombre de résultats. L’ajout manuel reste disponible pour chaque commune.
 
 Le journal distingue une page publiée, un retrait signalé et une vérification impossible. La disponibilité se confirme auprès du bailleur. Un blocage du site ou une panne DNS peut produire zéro fiche vérifiée. Le radar conserve les diagnostics et les informations déjà enregistrées. Les recherches sont lancées à la demande. Les candidatures et prises de contact restent à votre initiative.
 
 ## Stockage et intégration
+
+Si une collecte signale plusieurs échecs DNS, consultez le dernier diagnostic dans la veille ou le journal. Le lecteur HTTPS utilise le proxy HTTP configuré pour HTTPS et respecte `NO_PROXY` ; en accès direct il vérifie les adresses publiques des éditeurs. Sur Mac, le lanceur proposé dans l’interface locale permet de reprendre une prévisualisation depuis le Terminal avec le même profil et le même historique.
 
 Les recherches sont persistées en SQLite. Le suivi personnel est conservé dans une base de données distincte. L’emplacement s’affiche dans le terminal au démarrage. Pour le changer, renseignez `RADAR_DATA_DIR`. Pour une installation portable, créez le dossier `.local/data` dans le dépôt avant de lancer le serveur. Pour sauvegarder l’installation, arrêtez le service et copiez le dossier de données entier.
 
