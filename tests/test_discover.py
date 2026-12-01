@@ -1,0 +1,131 @@
+"""Small, network-independent fixtures for discovery and source-access regressions."""
+import json
+import socket
+import unittest
+from unittest.mock import patch
+
+from radar import discover as crawler
+from radar import public_http
+from radar.public_http import AccessError, Reply, Rules
+from radar.sources import CATALOGUES
+
+
+CAT = CATALOGUES["est"][0]
+DETAIL = "https://www.dufour.immo/immobilier/exemple-invente-la-valette-du-var-location-fr_LA00000000.htm"
+UNKNOWN = "https://www.dufour.immo/immobilier/exemple-invente-toulon-location-fr_LA00000001.htm"
+AD = """
+<html><head><title>T3 à louer</title></head><body>
+<h1>Appartement T3, La Valette-du-Var</h1>
+<p>Location au 3 ème étage, deux chambres et un garage fermé.</p>
+<dl><dt>Surface habitable</dt><dd>53,30 m²</dd></dl>
+<p>Dépôt de garantie 560 €. Loyer mensuel 735 € CC. Honoraires 400 €.</p>
+<footer>Cave au rez-de-chaussée, 800 € ailleurs.</footer></body></html>"""
+
+
+def reply(url, html):
+    return Reply(url, 200, {"Content-Type": "text/html"}, html)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_explicit_fields_only(self):
+        row = crawler.parse_listing(DETAIL, AD)
+        self.assertEqual((row["outcome"], row["city"], row["bedrooms"], row["floor"], row["garage"]),
+                         ("active", "La Valette-du-Var", 2, 3, "closed"))
+        self.assertEqual((row["area"], row["price"], row["price_basis"]), (53.3, 735, "CC"))
+        unknown = crawler.parse_listing(UNKNOWN, "<h1>T3 à louer à Toulon</h1><p>Appartement à proximité du port ; un cellier au rez-de-chaussée. Loyer de base 720 €/mois.</p>")
+        self.assertEqual((unknown["bedrooms"], unknown["floor"], unknown["garage"], unknown["price_basis"]), (None, None, "unknown", "HC"))
+
+    def test_structured_data_and_removed_pages(self):
+        offer = {"@context": "https://schema.org", "@type": "Apartment", "floorSize": {"value": 54.2},
+                 "numberOfBedrooms": 2, "floorLevel": "0", "address": {"addressLocality": "Toulon"},
+                 "offers": {"@type": "Offer", "price": "735.50", "priceCurrency": "EUR"}}
+        html = '<script type="application/ld+json">' + json.dumps(offer) + '</script><h1>Appartement à louer</h1><p>Appartement comprenant un séjour et une place dans un garage collectif de la résidence.</p>'
+        row = crawler.parse_listing(UNKNOWN, html)
+        self.assertEqual((row["floor"], row["price"], row["price_basis"], row["garage"]), (0, 735.50, None, "space"))
+        self.assertEqual(crawler.parse_listing(UNKNOWN, "<h1>Cette annonce n'est plus disponible</h1>")["outcome"], "unavailable")
+        self.assertEqual(crawler.parse_listing(UNKNOWN, "<title>Just a moment...</title>")["outcome"], "blocked")
+
+    def test_catalogue_links_and_fetch_from_source_for_current_city(self):
+        item_list = {"@type": "ItemList", "itemListElement": [{"@type": "ListItem", "item": DETAIL}]}
+        catalogue = '<script type="application/ld+json">' + json.dumps(item_list) + '</script><a href="' + DETAIL + '?utm_source=test">Consulter</a><a href="' + UNKNOWN + '">Toulon</a>'
+        with patch.object(crawler, "catalogues", return_value=(CAT,)), patch.object(crawler, "read_page", side_effect=lambda url: reply(url, catalogue if url == CAT else AD)) as read:
+            found, warnings = crawler.discover("Est", ["La Valette-du-Var"], lambda _: None)
+        self.assertEqual(warnings, [])
+        self.assertEqual([r["url"] for r in found], [DETAIL])
+        self.assertIs(found[0]["_inspectedByDiscovery"], True)
+        self.assertEqual(read.call_count, 2)
+
+    def test_discovery_for_new_commune_visits_catalogue_and_checks_each_address(self):
+        orpi, century, house = crawler.catalogues("Autres communes", ["Rennes"])
+        studio = "https://www.orpi.com/annonce-location-appartement-studio-rennes-exemple-fictif/"
+        neighbour = "https://www.century21.fr/trouver_logement/detail/0000000000/"
+        detail = "<h1>Studio à louer à Rennes</h1><p>Studio de 29 m², loyer 510 € par mois charges comprises.</p>"
+        address = {"@type": "Apartment", "address": {"addressLocality": "Nantes"}}
+        pages = {
+            orpi: f'<a href="{studio}">Studio T1 Rennes</a>',
+            century: f'<a href="{neighbour}">Studio</a>',
+            house: "<p>Aucune maison</p>",
+            studio: detail,
+            neighbour: detail + '<script type="application/ld+json">' + json.dumps(address) + "</script>",
+        }
+        with patch.object(crawler, "read_page", side_effect=lambda url: reply(url, pages[url])) as read:
+            found, _ = crawler.discover("Autres communes", ["Rennes"], lambda _: None)
+        self.assertEqual({call.args[0] for call in read.call_args_list}, set(pages))
+        self.assertEqual([(r["city"], r["url"], r["price_basis"]) for r in found], [("Rennes", studio, "CC")])
+
+    def test_arrondissements_nearby_towns_and_uncertain_locations(self):
+        self.assertIsNone(crawler.find_city("Appartement à Lillebonne", ["Lille"]))
+        self.assertIsNone(crawler.find_city("Entre Rennes et Nantes", ["Rennes", "Nantes"]))
+        self.assertEqual(crawler.find_city("Au cœur de Lyon 3ème", ["Lyon"]), "Lyon 3")
+        self.assertEqual(crawler.find_city("Appartement à Lyon (69003)", ["Lyon 3"]), "Lyon 3")
+        self.assertIsNone(crawler.find_city("Proche de Rennes", ["Rennes"]))
+        self.assertEqual(crawler.find_city("Lyon 3 pièces", ["Lyon 3", "Lyon"]), "Lyon")
+        self.assertEqual(crawler._locality({"addressLocality": "Lyon", "postalCode": "69004"}), "Lyon 4")
+        self.assertIsNone(crawler.selected_city("Lyon 4", {"lyon 3": "Lyon 3"}))
+        self.assertEqual(crawler.selected_city("Lyon 4", {"lyon": "Lyon"}), "Lyon")
+
+    def test_failures_do_not_claim_vacancy_or_empty_inventory(self):
+        with patch.object(crawler, "catalogues", return_value=(CAT,)), patch.object(crawler, "read_page", side_effect=AccessError("HTTP 429", "blocked")):
+            rows, warnings = crawler.discover("Est", ["Solliès-Pont"], lambda _: None)
+            self.assertEqual(rows, [])
+            self.assertTrue(any("429" in w for w in warnings))
+            self.assertEqual(crawler.inspect_listing(DETAIL)["outcome"], "blocked")
+        with patch.object(crawler, "read_page", return_value=reply(CAT, AD)):
+            self.assertEqual(crawler.inspect_listing(DETAIL)["outcome"], "unverified")
+        with patch.object(crawler, "read_page", side_effect=AccessError("HTTP 410", "unavailable")):
+            self.assertEqual(crawler.inspect_listing(DETAIL)["outcome"], "unavailable")
+
+    def test_dns_failure_survives_robots_cache_and_preserves_backoff(self):
+        host = "www.dufour.immo"
+        with patch.object(public_http, "_CACHE", {}), patch.object(public_http, "_NEXT", {}), \
+                patch.object(public_http.socket, "getaddrinfo", side_effect=socket.gaierror(-2, "Name lookup failed")) as resolve:
+            for _ in range(2):
+                result = crawler.inspect_listing(DETAIL)
+                self.assertEqual(result["outcome"], "unverified")
+                self.assertIn("Résolution DNS impossible pour " + host, result["reason"])
+                self.assertNotIn("gaierror", result["reason"])
+            self.assertEqual(resolve.call_count, 1)
+            self.assertIn(host, public_http._NEXT)
+
+    def test_robots_www_paths_and_public_dns(self):
+        r = Rules("User-agent: *\nDisallow: /\nUser-agent: LogementRadar\nDisallow: /immobilier/*\nAllow: /immobilier/detail$\nCrawl-delay: 2")
+        self.assertFalse(r.permits("/immobilier/detail?q=1"))
+        self.assertTrue(r.permits("/immobilier/detail"))
+        self.assertTrue(r.permits("/catalogue"))
+        self.assertEqual(r.delay, 2)
+        for url in ("http://www.dufour.immo/", "https://user@www.dufour.immo/a", "https://www.dufour.immo:81/a", "https://127.0.0.1/a", "https://www.dufour.immo.evil.invalid/a", "https://www.dufour.immo/%2e%2e/private"):
+            with self.assertRaises(AccessError):
+                public_http.safe_url(url)
+        address = (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))
+        with patch.object(public_http.socket, "getaddrinfo", return_value=[address]):
+            with self.assertRaises(AccessError):
+                public_http._addresses("www.dufour.immo")
+        forbidden_redirect = Reply(DETAIL, 302, {"Location": "https://127.0.0.1/private"}, "")
+        with patch.object(public_http, "_rules", return_value=Rules("")), patch.object(public_http, "_request", return_value=forbidden_redirect) as request:
+            with self.assertRaises(AccessError):
+                public_http.read_page(DETAIL)
+            self.assertEqual(request.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

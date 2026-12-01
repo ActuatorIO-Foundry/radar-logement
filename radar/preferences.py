@@ -1,0 +1,248 @@
+"""Validation du profil et comparaison des exigences aux faits d'une fiche publiée."""
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+
+from .sources import selected_city, fold
+
+
+AMENITY_LABELS = {
+    "balcony": "Balcon", "terrace": "Terrasse", "fiber": "Fibre optique",
+    "dishwasher": "Lave-vaisselle", "fridge": "Réfrigérateur", "oven": "Four",
+    "hob": "Plaques de cuisson", "airConditioning": "Climatisation", "cellar": "Cave",
+    "quiet": "Environnement calme",
+}
+FURNISHINGS = {"unfurnished": "non meublé", "furnished": "meublé"}
+PARKING = {"space": "place de stationnement", "garage": "garage", "closed": "box fermé"}
+
+
+def defaults():
+    """Un nouveau profil indépendant à chaque appel."""
+    return dict(minBedrooms=2, minArea=None, groundFloor="exclude", furnishing="any",
+                parking="any", maxDpe=None, elevatorFromFloor=None, amenities=[], longTerm=True)
+
+
+def validate(criteria):
+    if not isinstance(criteria, dict):
+        raise ValueError("Les critères doivent former un objet.")
+    result = defaults()
+    if criteria.keys() - result.keys():
+        raise ValueError("Critère de recherche inconnu.")
+    result.update(criteria)
+    for key, label, minimum in (("minBedrooms", "Nombre de chambres", 0), ("minArea", "Surface", 1),
+                                ("elevatorFromFloor", "Étage à partir duquel l’ascenseur est requis", 1)):
+        value = result[key]
+        if value is None and key != "minBedrooms":
+            continue
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"{label} : indiquez un entier supérieur ou égal à {minimum}.")
+    for key, options in (("groundFloor", ("allow", "preferAbove", "exclude")),
+                         ("furnishing", ("any", *FURNISHINGS)), ("parking", ("any", *PARKING))):
+        if result[key] not in options:
+            raise ValueError(f"Valeur non reconnue pour {key}.")
+    dpe = result["maxDpe"]
+    if dpe is not None:
+        if not isinstance(dpe, str) or dpe.upper() not in tuple("ABCDEFG"):
+            raise ValueError("La classe énergétique maximale doit aller de A à G.")
+        result["maxDpe"] = dpe.upper()
+    if type(result["longTerm"]) is not bool:
+        raise ValueError("Le choix de location longue durée doit être vrai ou faux.")
+    amenities = result["amenities"]
+    if not isinstance(amenities, list) or any(not isinstance(a, str) or a not in AMENITY_LABELS for a in amenities):
+        raise ValueError("La liste des équipements contient une valeur inconnue.")
+    result["amenities"] = list(dict.fromkeys(amenities))
+    return result
+
+
+# Les mots isolés sont lus dans le descriptif du bien, jamais dans les filtres du portail.
+_FEATURES = {
+    "balcony": r"balcons?", "terrace": r"terrasses?", "fiber": r"fibre(?: optique)?",
+    "dishwasher": r"lave vaisselle", "fridge": r"refrigerateur|frigo",
+    "oven": r"four(?:s)?(?! (?:a )?micro ondes)", "hob": r"plaques? (?:de cuisson|(?:a )?induction|vitroceramiques?|electriques?|au gaz)",
+    "airConditioning": r"climatisation|climatise(?:e|es|s)?", "cellar": r"caves?",
+    "quiet": r"au calme|(?:rue|quartier|residence|environnement|secteur|appartement|logement) (?:tres )?calme",
+    "elevator": r"ascenseurs?",
+}
+_NEGATIVE_BEFORE = re.compile(
+    r"\b(?:sans|ni|aucune?|pas|absence d[e]?|depourvu[e]? d[e]?|pas d[e]?|non equipe[e]? d[e]?)"
+    r"\s+(?:(?:un|une|de|d|le|la|l)\s+)*$")
+_NEGATIVE_AFTER = re.compile(
+    r"^\s*(?::\s*)?(?:non(?:\s*[,.;]|\s*$| (?:inclus|installe|fourni|raccorde|disponible))|"
+    r"absent|inexistant|hors service|en panne|indisponible|n est pas (?:inclus|installe|fourni|disponible))\b")
+_POSSIBLE_BEFORE = re.compile(
+    r"\b(?:emplacement|branchement|attente|raccordement possible|pre equipement|preinstallation|"
+    r"possibilite|eligible|eligibilite|prevoir|option|demande de)"
+    r"(?:\s+(?:prevu|disponible|pour|a|la|le|l|en|de|d|un|une|y|installer|raccorder|installation|mettre)){0,7}\s*$")
+_POSSIBLE_AFTER = re.compile(
+    r"^\s*(?::\s*)?(?:possible|(?:en|sur) option|facultati|a (?:confirmer|installer|prevoir)|"
+    r"(?:sur|uniquement sur) demande|non renseigne|dans la rue|a proximite|prevu|eligible|arrivee prochaine)")
+
+
+def _normalized(text):
+    text = unicodedata.normalize("NFKD", text.casefold())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r"[\t ]+", " ", re.sub(r"[-‐‑–—'’]", " ", text))
+
+
+def _presence(clause, match):
+    before, after = clause[:match.start()], clause[match.end():]
+    # Une mention optionnelle (ou une interrogation) ne prouve ni présence ni absence.
+    if clause.rstrip().endswith("?") or _POSSIBLE_AFTER.search(after) or _POSSIBLE_BEFORE.search(before):
+        return None
+    if _NEGATIVE_BEFORE.search(before) or _NEGATIVE_AFTER.search(after):
+        return False
+    if re.search(r"\b(?:sans|pas de|aucune?) (?:balcon|terrasse|ascenseur|cave|four|climatisation|fibre|lave vaisselle) (?:et|ou) $", before):
+        return False
+    # Un point d'intérêt voisin, une terrasse de café ou une cave à vin ne décrivent pas le lot.
+    if re.search(r"\b(?:en face|a proximite|proche|voisin) (?:de |d |du |des |la |le |l |une? )*$", before):
+        return None
+    if re.match(r"\s+(?:du (?:cafe|restaurant|voisin)|a vin|de (?:l immeuble voisin|l appartement voisin))\b", after):
+        return None
+    return True
+
+
+def facts_from_text(text):
+    """Les champs absents, contradictoires ou uniquement envisagés restent inconnus."""
+    facts = {"amenities": {}}
+    if not isinstance(text, str) or not text.strip():
+        return facts
+    normalized = _normalized(text)
+    # Aucune assimilation automatique entre une cuisine équipée et les appareils présents.
+    clauses = re.findall(r"[^;.?!\n]+[?]?", normalized)
+    clauses = [part.strip() for clause in clauses for part in re.split(r"\b(?:mais|cependant|en revanche)\b", clause)]
+    furnishing = set()
+    observations = {key: set() for key in _FEATURES}
+    for clause in clauses:
+        if not clause:
+            continue
+        if not re.search(r"\b(?:possibilite|peut etre|au choix|eventuellement|en option|sur demande)\b|\?", clause):
+            unfurnished = re.search(r"\b(?:non meuble[e]?|sans meubles?|(?:location|bail|loue[e]?|appartement|logement|maison|villa) (?:est )?(?:vide|nu[e]?))\b", clause)
+            furnished = re.search(
+                r"\b(?:location|bail|loue[e]?|appartement|logement|maison|villa|studio|duplex|[tf][1-9]) "
+                r"(?:est |entierement )?meuble[e]?\b|^meuble[e]?\s*(?::\s*oui)?$", clause)
+            if unfurnished:
+                furnishing.add("unfurnished")
+            if furnished:
+                furnishing.add("furnished")
+            if re.search(r"\b(?:vide|non meuble[e]?) ou meuble[e]?\b|\bmeuble[e]? ou (?:vide|non meuble[e]?)\b", clause):
+                furnishing.update(FURNISHINGS)
+        for part in clause.split(","):
+            for key, pattern in _FEATURES.items():
+                for match in re.finditer(r"\b(?:" + pattern + r")\b", part):
+                    value = _presence(part, match)
+                    if value is not None:
+                        observations[key].add(value)
+    if len(furnishing) == 1:
+        facts["furnishing"] = furnishing.pop()
+    for key, values in observations.items():
+        if len(values) == 1:
+            if key == "elevator":
+                facts["elevator"] = values.pop()
+            else:
+                facts["amenities"][key] = values.pop()
+    return facts
+
+
+def _number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def evaluate(fresh_listing, settings):
+    """L'état d'une exigence s'appuie exclusivement sur les éléments de cette observation."""
+    criteria = validate(settings.get("criteria", {}))
+    row = fresh_listing
+    matched, missing, conflicts, preferences = [], [], [], []
+    hits = known = 0
+
+    def require(value, label, detail=None):
+        target = missing if value is None else matched if value else conflicts
+        full_label = f"{label} — {detail}" if detail else label
+        target.append(full_label)
+        return {"result": value, "label": full_label}
+
+    def prefer(value, label):
+        nonlocal hits, known
+        if type(value) is bool:
+            known += 1
+            hits += int(value)
+            state = "annoncé" if value else "absent ou non satisfait"
+        else:
+            state = "non renseigné"
+        preferences.append(f"{label} — {state}")
+
+    price, limit = row.get("price"), settings.get("budgetMax")
+    basis = row.get("priceBasis") or row.get("price_basis")
+    budget_note = f"Budget maximal de {limit:g} € CC" if _number(limit) else "Loyer charges comprises"
+    quoted = row.get("listedPrice")
+    if _number(limit) and _number(quoted) and quoted > limit and basis in ("CC", "HC"):
+        budget = require(False, budget_note, f"loyer affiché de {quoted:g} € {basis} déjà supérieur au plafond")
+    elif basis != "CC" or not _number(price) or price <= 0:
+        surcharge = (basis == "CC" and criteria["parking"] != "any" and row.get("parkingIncluded") is False
+                     and not _number(row.get("garageExtra")))
+        budget = require(None, budget_note, "supplément du stationnement à chiffrer" if surcharge else "total mensuel à confirmer")
+    elif _number(limit) and price > limit:
+        budget = require(False, budget_note, f"{price:g} € CC")
+    else:
+        budget = require(True, budget_note, f"{price:g} € CC")
+
+    chosen = {fold(city): city for city in settings.get("communes", [])}
+    if chosen:
+        city = row.get("city")
+        require(bool(selected_city(city, chosen)) if city else None, "Commune sélectionnée", city or "lieu à confirmer")
+
+    bedrooms, area, floor = row.get("bedrooms"), row.get("area"), row.get("floor")
+    for value, threshold, label in ((bedrooms, criteria["minBedrooms"], "chambre(s)"),
+                                    (area, criteria["minArea"], "m² habitables")):
+        if threshold:
+            observed = _number(value) and value >= 0
+            require(value >= threshold if observed else None, f"Au moins {threshold} {label}",
+                    f"{value:g} annoncé(s)" if observed else "à confirmer")
+    ground = criteria["groundFloor"]
+    above = floor > 0 if _number(floor) else None
+    if ground == "exclude":
+        require(above, "Étage supérieur au rez-de-chaussée")
+    elif ground == "preferAbove":
+        prefer(above, "Étage supérieur au rez-de-chaussée")
+
+    furnishing = criteria["furnishing"]
+    if furnishing != "any":
+        actual = row.get("furnishing")
+        require(actual == furnishing if actual in FURNISHINGS else None, "Logement " + FURNISHINGS[furnishing],
+                FURNISHINGS.get(actual, "à confirmer"))
+    parking = criteria["parking"]
+    if parking != "any":
+        actual = row.get("garage")
+        if actual not in (*PARKING, "none") or (actual == "garage" and parking == "closed"):
+            satisfied = None
+        else:
+            order = {"none": 0, "space": 1, "garage": 2, "closed": 3}
+            satisfied = order[actual] >= order[parking]
+        require(satisfied, "Stationnement requis : " + PARKING[parking],
+                PARKING.get(actual, "absent" if actual == "none" else "à confirmer"))
+    if criteria["maxDpe"]:
+        dpe = row.get("dpe")
+        documented = isinstance(dpe, str) and dpe.upper() in tuple("ABCDEFG")
+        require(dpe.upper() <= criteria["maxDpe"] if documented else None, "DPE maximal " + criteria["maxDpe"],
+                f"classe {dpe.upper()}" if documented else "à confirmer")
+    elevator_floor = criteria["elevatorFromFloor"]
+    if elevator_floor is not None:
+        lift = row.get("elevator")
+        if _number(floor) and floor < elevator_floor:
+            require(True, f"Ascenseur à partir de l’étage {elevator_floor}", "logement situé en dessous du seuil")
+        else:
+            satisfies = True if lift is True else False if lift is False and _number(floor) else None
+            require(satisfies, f"Ascenseur à partir de l’étage {elevator_floor}")
+    if criteria["longTerm"]:
+        if row.get("seasonal") is True or row.get("longTerm") is False:
+            require(False, "Location longue durée", "bail temporaire signalé")
+        else:
+            require(True if row.get("longTerm") is True else None, "Location longue durée")
+    amenities = row.get("amenities")
+    for key in criteria["amenities"]:
+        prefer(amenities.get(key) if isinstance(amenities, dict) else None, AMENITY_LABELS[key])
+    status = "excluded" if conflicts else "review" if missing else "candidate"
+    return dict(status=status, matched=matched, missing=missing, conflicts=conflicts,
+                preferences=preferences, preferenceHits=hits, preferenceKnown=known,
+                budget=budget, requirementCount=len(matched) + len(missing) + len(conflicts) - 1)

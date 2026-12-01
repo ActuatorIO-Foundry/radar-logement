@@ -1,0 +1,260 @@
+"""Small HTTPS-only reader with DNS pinning, per-origin politeness and robots checks."""
+import http.client
+import ipaddress
+import re
+import socket
+import ssl
+import threading
+import time
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+
+from .sources import HOSTS
+
+AGENT = "LogementRadar"
+DNS_FAILURE = "Résolution DNS impossible pour "
+TIMEOUT = 4
+BODY_LIMIT = 2_500_000
+ROBOTS_LIMIT = 512_000
+_LOCKS = {host: threading.Lock() for host in HOSTS}
+_ROBOT_LOCKS = {host: threading.Lock() for host in HOSTS}
+_NEXT = {}
+_CACHE = {}
+_CONTEXT = ssl.create_default_context()
+
+
+class AccessError(Exception):
+    def __init__(self, message, outcome="unverified"):
+        super().__init__(message)
+        self.outcome = outcome
+
+
+def safe_url(url):
+    if not isinstance(url, str) or len(url) > 2500 or re.search(r"[\x00-\x20\\\x7f]", url):
+        raise AccessError("URL invalide.")
+    try:
+        p = urlsplit(url)
+        if p.scheme != "https" or p.username is not None or p.password is not None or p.port not in (443, None) or p.hostname not in HOSTS:
+            raise AccessError("Hôte, protocole ou port hors périmètre.")
+        if re.search(r"[\x00-\x1f\\\x7f]", unquote(p.path + p.query)) or ".." in unquote(p.path).split("/"):
+            raise AccessError("Chemin invalide.")
+    except ValueError as exc:
+        raise AccessError("Adresse invalide.") from exc
+    return urlunsplit(("https", p.hostname, quote(p.path or "/", safe="/%:@!$&'()*+,;=-._~"), quote(p.query, safe="=&;%+:@/?,$!()'*-._~"), ""))
+
+
+def _addresses(host):
+    reason = f"{DNS_FAILURE}{host} ; aucune adresse réseau obtenue pour ce site."
+    try:
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise AccessError(reason) from exc
+    if not addresses:
+        raise AccessError(reason)
+    for _, _, _, _, sockaddr in addresses:
+        ip = ipaddress.ip_address(sockaddr[0].split("%")[0])
+        if not ip.is_global or ip.is_multicast or getattr(ip, "ipv4_mapped", None):
+            raise AccessError("Résolution vers une adresse non publique refusée.")
+    return addresses
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    def connect(self):
+        # Connect to the vetted address itself. TLS still checks the original hostname.
+        errors = []
+        end = time.monotonic() + TIMEOUT
+        for family, kind, proto, _, addr in _addresses(self.host):
+            with_socket = socket.socket(family, kind, proto)
+            try:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Délai de connexion dépassé.")
+                with_socket.settimeout(remaining)
+                with_socket.connect(addr)
+                self.sock = _CONTEXT.wrap_socket(with_socket, server_hostname=self.host)
+                return
+            except OSError as exc:
+                with_socket.close()
+                errors.append(exc)
+        raise errors[-1]
+
+
+@dataclass
+class Reply:
+    url: str
+    status: int
+    headers: object
+    body: str
+
+
+def _retry_after(value):
+    if value:
+        try:
+            if value.isdigit():
+                return int(value)
+            return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, OverflowError, TypeError):
+            pass
+    return 900
+
+
+def _request(url, limit, delay=0.35):
+    p = urlsplit(safe_url(url))
+    host = p.hostname
+    with _LOCKS[host]:
+        pause = _NEXT.get(host, 0) - time.monotonic()
+        if pause > 3:
+            raise AccessError("Source en temporisation (politesse ou Retry-After).", "blocked")
+        if pause > 0:
+            time.sleep(pause)
+        conn = _PinnedHTTPS(host, timeout=TIMEOUT, context=_CONTEXT)
+        try:
+            conn.request("GET", p.path + ("?" + p.query if p.query else ""), headers={
+                "User-Agent": AGENT + "/1.0", "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.2",
+                "Accept-Encoding": "identity", "Connection": "close",
+            })
+            resp = conn.getresponse()
+            raw = b""
+            if resp.status == 200:
+                if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise AccessError("Encodage de transport non pris en charge.")
+                raw = resp.read(limit + 1)
+                if len(raw) > limit:
+                    raise AccessError("Page trop volumineuse.")
+            if resp.status in (403, 429, 503):
+                delay = max(delay, _retry_after(resp.headers.get("Retry-After")))
+            encoding = resp.headers.get_content_charset() or "utf-8"
+            try:
+                body = raw.decode(encoding, errors="replace")
+            except LookupError:
+                body = raw.decode("utf-8", errors="replace")
+            return Reply(url, resp.status, resp.headers, body)
+        except (OSError, http.client.HTTPException) as exc:
+            raise AccessError(f"Accès réseau impossible ({type(exc).__name__}).") from exc
+        finally:
+            _NEXT[host] = time.monotonic() + delay
+            conn.close()
+
+
+class Rules:
+    """Case-insensitive agent names, longest matching rule, Allow wins ties, * and $."""
+    def __init__(self, content):
+        groups = []
+        agents, records = [], []
+        for line in content.splitlines():
+            field, separator, value = line.split("#", 1)[0].partition(":")
+            if not separator:
+                continue
+            field, value = field.strip().lower(), value.strip()
+            if field == "user-agent":
+                if records:
+                    groups.append((agents, records))
+                    agents, records = [], []
+                agents.append(value.lower())
+            elif agents and field in ("allow", "disallow", "crawl-delay", "request-rate"):
+                records.append((field, value))
+        groups.append((agents, records))
+        rank = lambda names: max((len(n) if n != "*" else 0 for n in names if n and (n == "*" or n in AGENT.lower())), default=-1)
+        best = max(rank(names) for names, _ in groups)
+        self.delay = 0.35
+        self.rules = []
+        for names, records in groups:
+            if best < 0 or rank(names) != best:
+                continue
+            for field, value in records:
+                if field == "crawl-delay" and re.fullmatch(r"\d+(?:\.\d+)?", value):
+                    self.delay = max(self.delay, float(value))
+                elif field == "request-rate" and re.fullmatch(r"[1-9]\d*/\d+", value):
+                    count, seconds = map(int, value.split("/"))
+                    self.delay = max(self.delay, seconds / count)
+                elif field in ("allow", "disallow") and value:
+                    # Direct matching below avoids pathological wildcard regular expressions.
+                    pattern = value.rstrip("$").split("*")
+                    self.rules.append((len(value.replace("*", "").rstrip("$")), field == "allow", pattern, value.endswith("$")))
+
+    def permits(self, path):
+        matched = []
+        for length, allow, parts, anchored_end in self.rules:
+            if not path.startswith(parts[0]):
+                continue
+            if len(parts) == 1:
+                if not anchored_end or path == parts[0]:
+                    matched.append((length, allow))
+                continue
+            pos = len(parts[0])
+            for part in parts[1:-1]:
+                start = path.find(part, pos)
+                if start < 0:
+                    break
+                pos = start + len(part)
+            else:
+                last = parts[-1]
+                if (path[pos:].endswith(last) if anchored_end else last in path[pos:]):
+                    matched.append((length, allow))
+        return max(matched, default=(0, True))[1]
+
+
+_REDIRECTS = (301, 302, 303, 307, 308)
+
+
+def _rules(host):
+    with _ROBOT_LOCKS[host]:
+        entry = _CACHE.get(host)
+        if entry and time.monotonic() < entry[0]:
+            result = entry[1]
+        else:
+            url = f"https://{host}/robots.txt"
+            try:
+                for _ in range(4):
+                    r = _request(url, ROBOTS_LIMIT)
+                    if r.status not in _REDIRECTS:
+                        break
+                    url = safe_url(urljoin(url, r.headers.get("Location", "")))
+                    if urlsplit(url).hostname != host:
+                        raise AccessError("Redirection de robots.txt vers un autre hôte, accès suspendu.", "blocked")
+                if r.status in (404, 410):
+                    result = Rules("")
+                elif r.status != 200:
+                    raise AccessError(f"robots.txt HTTP {r.status} ; parcours suspendu.", "blocked")
+                elif r.body.lstrip().startswith("<"):
+                    raise AccessError("robots.txt renvoie une page HTML ; parcours suspendu.", "blocked")
+                else:
+                    result = Rules(r.body)
+            except AccessError as exc:
+                result = exc
+            _CACHE[host] = (time.monotonic() + (90 if isinstance(result, AccessError) else 3600), result)
+        if isinstance(result, AccessError):
+            raise AccessError(str(result), result.outcome)
+        return result
+
+
+def read_page(url):
+    url = safe_url(url)
+    visited = set()
+    for _ in range(5):
+        if url in visited:
+            raise AccessError("Boucle de redirections.")
+        visited.add(url)
+        p = urlsplit(url)
+        rules = _rules(p.hostname)
+        path_query = p.path + ("?" + p.query if p.query else "")
+        if not rules.permits(path_query) or not rules.permits(unquote(path_query)):
+            raise AccessError("Accès refusé par robots.txt.", "blocked")
+        reply = _request(url, BODY_LIMIT, rules.delay)
+        if reply.status in _REDIRECTS:
+            location = reply.headers.get("Location")
+            if not location:
+                raise AccessError("Redirection sans cible.")
+            url = safe_url(urljoin(url, location))
+            continue
+        if reply.status in (401, 403, 429, 451):
+            raise AccessError(f"HTTP {reply.status} ; accès refusé ou limité.", "blocked")
+        if reply.status in (404, 410):
+            raise AccessError(f"HTTP {reply.status}.", "unavailable")
+        if reply.status != 200:
+            raise AccessError(f"HTTP {reply.status}.")
+        if not re.search(r"text/html|application/xhtml", reply.headers.get("Content-Type", ""), re.I):
+            raise AccessError("La ressource n’est pas une page HTML.")
+        return reply
+    raise AccessError("Trop de redirections.")
