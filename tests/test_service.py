@@ -1,0 +1,198 @@
+"""Exercise the actual HTTP request handler without needing an open listening port."""
+from contextlib import contextmanager
+import http.client
+import json
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlencode
+
+from radar.seed import default_settings, load_baseline
+from radar.store import Store
+from server import Handler, Radar, exclusive_store
+
+
+class ServiceTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.store = Store(self.directory, load_baseline(), default_settings())
+        self.started = threading.Event()
+        self.proceed = threading.Event()
+        self.recent = []
+
+        def fixture_pipeline(settings, known, discover, inspect, emit, save):
+            self.recent.append(settings['_recentChecks'])
+            self.assertEqual(known, [])
+            emit('Découverte', 'running', 'Contrôle en cours.')
+            self.started.set()
+            if not self.proceed.wait(timeout=3):
+                raise RuntimeError('Test de terminaison')
+            emit('Découverte', 'completed', 'Source contrôlée.')
+            return {'status': 'completed', 'verified': 1, 'checkedUrls': ['https://example.test/a']}
+
+        self.app = Radar(self.store, '', True, fixture_pipeline, None, None)
+
+    def request(self, method, path, body=b'', headers=None):
+        headers = dict({'Host': '127.0.0.1:8766'}, **(headers or {}))
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+            headers['Content-Type'] = 'application/json'
+        headers['Content-Length'] = str(len(body))
+        raw = f'{method} {path} HTTP/1.0\r\n'.encode()
+        raw += ''.join(f'{name}: {value}\r\n' for name, value in headers.items()).encode() + b'\r\n' + body
+        with self._pair() as (client, server):
+            client.sendall(raw)
+            worker = threading.Thread(target=Handler, args=(server, ('127.0.0.1', 12345), SimpleNamespace()), kwargs={'app': self.app}, daemon=True)
+            worker.start()
+            with http.client.HTTPResponse(client) as resp:
+                resp.begin()
+                data = resp.read()
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                if data and resp.headers.get_content_type() == 'application/json':
+                    data = json.loads(data)
+                return resp.status, resp.headers, data
+
+    @staticmethod
+    @contextmanager
+    def _pair():
+        client, server = socket.socketpair()
+        with client, server:
+            yield client, server
+
+    def wait_done(self, rid):
+        for _ in range(100):
+            row = self.store.get_run(rid)
+            if row['finishedAt']:
+                return row
+            time.sleep(.02)
+        self.fail('La recherche ne s’est pas terminée.')
+
+    def test_ui_health_and_filters(self):
+        self.assertIn(b'Radar logement', self.request('GET', '/')[2])
+        self.assertEqual(self.request('GET', '/app.js')[0], 200)
+        self.assertEqual(self.request('GET', '/health')[2]['service'], 'logement-radar')
+        self.assertEqual(len(self.request('GET', '/api/state')[2]['listings']), 0)
+        self.assertEqual(self.request('GET', '/api/metrics')[2]['totalListings'], 0)
+        self.assertEqual(self.request('PUT', '/api/settings', {'communes': ['Ollioules'], 'budgetTarget': 700})[0], 200)
+        self.assertEqual(self.request('PUT', '/api/settings', {'budgetMax': 650})[0], 400)
+        self.assertEqual(self.request('GET', '/api/settings')[2]['budgetTarget'], 700)
+
+    def test_run_lock_events_metrics_and_rotation(self):
+        self.store.update_settings({'communes': ['Ollioules']})
+        status, headers, run = self.request('POST', '/api/runs', {})
+        self.assertEqual(status, 202)
+        self.assertEqual(headers['Location'], '/api/runs/' + run['id'])
+        self.assertTrue(self.started.wait(1))
+        self.assertEqual(self.request('POST', '/api/runs', {})[0], 409)
+        self.proceed.set()
+        result = self.wait_done(run['id'])
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['stages'][0]['status'], 'completed')
+        self.assertEqual(len(result['events']), 2)
+        metrics = self.request('GET', '/api/metrics')[2]
+        self.assertNotIn('checkedUrls', metrics['lastRun']['stats'])
+        self.assertEqual(metrics['lastRun']['stats']['verified'], 1)
+        self.assertEqual(metrics['runsByStatus'], {'completed': 1})
+        self.wait_done(self.request('POST', '/api/runs', {})[2]['id'])
+        self.assertEqual(self.recent, [[], ['https://example.test/a']])
+        fresh = Store(self.directory, load_baseline(), default_settings())
+        self.assertEqual(fresh.metrics()['totalRuns'], 2)
+
+    def test_full_search_from_catalogue_to_monitoring(self):
+        from unittest.mock import patch
+        from radar.discover import discover, inspect_listing
+        from radar.pipeline import run
+        from radar.public_http import Reply
+
+        catalogue = "https://www.agencejoly.com/location/1"
+        url = "https://www.agencejoly.com/location/ollioules/appartement/999999-test-fictif"
+        agency_page = f'<html><h1>Locations</h1><a href="{url}">Ollioules T3</a></html>'
+        offer = ("<html><title>Location appartement à Ollioules</title>"
+                 "<h1>Location appartement T3 à Ollioules</h1><main>"
+                 "Résidence principale, 2 chambres, 2e étage. Appartement rénové de 59 m². "
+                 "Quartier calme. Garage individuel fermé inclus. Loyer 735 € charges comprises. "
+                 "DPE C.</main></html>")
+
+        def fixture_http(address):
+            self.assertIn(address, (catalogue, url))
+            return Reply(address, 200, {'Content-Type': 'text/html'}, agency_page if address == catalogue else offer)
+
+        # No baseline for this case: the first pass must create a new live result, the next a price change.
+        with tempfile.TemporaryDirectory() as work:
+            self.store = Store(work, [], default_settings())
+            self.store.update_settings({'communes': ['Ollioules']})
+            self.app = Radar(self.store, '', True, run, discover, inspect_listing)
+            with patch('radar.discover.catalogues', return_value=(catalogue,)), patch('radar.discover.read_page', side_effect=fixture_http):
+                for price, change in [(735, 0), (715, 1)]:
+                    if change:
+                        offer = offer.replace('735 €', '715 €')
+                    response = self.request('POST', '/api/runs', {})
+                    self.assertEqual(response[0], 202)
+                    receipt = self.wait_done(response[2]['id'])
+                    self.assertEqual(receipt['status'], 'completed', receipt['stats'])
+                    metrics = self.request('GET', '/api/metrics')[2]
+                    self.assertEqual(metrics['lastRun']['stats']['changed'], change)
+                    self.assertEqual(metrics['lastRun']['stats']['new'], 1 - change)
+                    self.assertEqual(metrics['liveCandidates'], 1)
+                    listing, = self.request('GET', '/api/state')[2]['listings']
+                    self.assertEqual(listing['price'], price)
+                    self.assertEqual(listing['verification'], 'active')
+
+    def test_local_origin_and_private_access(self):
+        self.assertEqual(self.request('GET', '/api/metrics', headers={'Host': 'untrusted.test'})[0], 403)
+        self.assertEqual(self.request('POST', '/api/runs', {}, {'Origin': 'http://example.test'})[0], 403)
+        self.app.token = 'a' * 33
+        self.assertEqual(self.request('GET', '/health')[0], 200)
+        self.assertEqual(self.request('GET', '/api/metrics')[0], 401)
+        self.assertEqual(self.request('GET', '/api/metrics', headers={'Authorization': 'Bearer ' + self.app.token})[0], 200)
+        form = urlencode({'token': self.app.token}).encode()
+        status, headers, _ = self.request('POST', '/session', form, {'Content-Type': 'application/x-www-form-urlencoded'})
+        self.assertEqual(status, 303)
+        cookie = headers['Set-Cookie'].split(';')[0]
+        self.assertEqual(self.request('GET', '/api/settings', headers={'Cookie': cookie})[0], 200)
+        self.assertEqual(self.request('GET', '/api/settings', headers={'Cookie': cookie + 'abc'})[0], 401)
+
+    def test_manual_shortlist_updates_with_profile_and_keeps_visit_private(self):
+        state = self.request('GET', '/api/state')[2]
+        self.assertEqual(state['settings']['communes'], [])
+        self.assertEqual(self.request('PUT', '/api/settings', {
+            'communes': ['Rennes'], 'criteria': {'minBedrooms': 2}
+        })[0], 200)
+        observation = {
+            'url': 'https://example.test/locations/principal', 'title': 'Fiche de test',
+            'city': 'Rennes', 'price': 720, 'priceBasis': 'CC', 'bedrooms': 2, 'floor': 1,
+            'lease': 'longTerm'
+        }
+        code, _, listing = self.request('POST', '/api/listings/manual', observation)
+        self.assertEqual(code, 201)
+        self.assertEqual(listing['status'], 'candidate')
+        self.assertEqual(self.request('POST', '/api/listings/manual', observation)[0], 200)
+        path = '/api/listings/' + listing['id'] + '/followup'
+        visit = {'stage': 'visit', 'visitDate': '2027-01-05', 'note': 'Note personnelle de test'}
+        self.assertEqual(self.request('PUT', path, visit)[2], visit)
+        self.assertEqual(self.request('PUT', '/api/settings', {'criteria': {'minBedrooms': 3}})[0], 200)
+        (updated,) = self.request('GET', '/api/state')[2]['listings']
+        self.assertEqual(updated['status'], 'excluded')
+        self.assertEqual(updated['verification'], 'manual')
+        self.assertEqual(updated['followup'], visit)
+        metrics = self.request('GET', '/api/metrics')[2]
+        self.assertEqual(metrics['liveListings'], 0)
+        self.assertNotIn(visit['note'], json.dumps(metrics, ensure_ascii=False))
+
+    def test_recovery_and_exclusive_access(self):
+        with exclusive_store(self.directory):
+            with self.assertRaises(RuntimeError), exclusive_store(self.directory):
+                self.fail('Le second service ne doit pas obtenir le verrou.')
+        self.assertEqual(self.request('POST', '/api/runs', {})[0], 400)
+        self.store.update_settings({'communes': ['Rennes']})
+        queued = self.store.create_run()
+        self.store.recover()
+        self.assertEqual(self.store.get_run(queued['id'])['status'], 'interrupted')
+        self.assertNotEqual(self.store.create_run()['id'], queued['id'])
