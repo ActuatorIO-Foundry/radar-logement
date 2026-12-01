@@ -1,12 +1,12 @@
 import os
-import socket
+import selectors
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from radar.seed import default_settings
 from radar.store import Store
@@ -83,20 +83,17 @@ class MacLauncherTest(unittest.TestCase):
             store.update_settings({'communes': ['Rennes']})
             run = store.create_run()
             store.update_run(run['id'], lambda item: item.update(status='failed', error='Diagnostic fictif'))
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', 0))
-                port = sock.getsockname()[1]
             env = dict(os.environ, RADAR_DATA_DIR=str(data), RADAR_TOKEN='')
-            proc = subprocess.Popen([sys.executable, str(launcher.ROOT / 'server.py'), '--port', str(port)],
-                                    cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen([sys.executable, str(launcher.ROOT / 'server.py'), '--host', '127.0.0.1', '--port', '0'],
+                                    cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
-                for _ in range(80):
-                    try:
-                        launcher.read_local(port, '/health')
-                        break
-                    except ConnectionRefusedError:
-                        time.sleep(.05)
-                self.assertIsNone(proc.poll())
+                with selectors.DefaultSelector() as ready:
+                    ready.register(proc.stdout, selectors.EVENT_READ)
+                    self.assertTrue(ready.select(20), 'Le serveur de test ne signale pas son démarrage.')
+                line = proc.stdout.readline().rstrip()
+                self.assertTrue(line.startswith('Radar logement · http://127.0.0.1:'), line)
+                port = urlsplit(line.split(' · ', 1)[1]).port
+                self.assertEqual(launcher.read_local(port, '/health')['application'], launcher.APP)
                 marker = root / '.local/session-preview.pid'
                 marker.write_text(str(proc.pid))
                 target = root / 'second-checkout/.local/data'
@@ -111,3 +108,4 @@ class MacLauncherTest(unittest.TestCase):
                 if proc.poll() is None:
                     proc.terminate()
                     proc.wait(timeout=5)
+                proc.stdout.close()
