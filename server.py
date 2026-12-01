@@ -55,6 +55,29 @@ def mac_launcher_zip(directory, port):
     return buf.getvalue()
 
 
+def commune_results(path, query):
+    from radar import localities
+    fields = parse_qs(query, keep_blank_values=True, max_num_fields=4)
+    if path == '/api/communes':
+        if set(fields) - {'q'} or len(fields.get('q', [''])) != 1:
+            raise ValueError('Indiquez un seul nom, code postal ou code INSEE.')
+        value = fields.get('q', [''])[0].strip()
+        if len(value) > 100:
+            raise ValueError('Le texte de recherche est trop long.')
+        rows = localities.search(value, limit=20) if value else []
+    else:
+        if set(fields) != {'code', 'km'} or any(len(values) != 1 for values in fields.values()):
+            raise ValueError('Indiquez un code INSEE et un rayon en kilomètres.')
+        code = fields['code'][0].strip().upper()
+        km = fields['km'][0]
+        if not re.fullmatch(r'[0-9]{1,2}', km) or int(km) > 50:
+            raise ValueError('Choisissez un rayon entier entre 0 et 50 km.')
+        if not localities.get(code):
+            raise ValueError('Commune de départ inconnue.')
+        rows = localities.within(code, int(km))
+    return {'communes': rows, 'total': len(rows)}
+
+
 def loopback(host):
     if host.lower() == 'localhost':
         return True
@@ -236,6 +259,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, LOGIN, 'text/html; charset=utf-8')
             return self.reply(401, {'error': 'Jeton requis. Ouvre la page d’accueil pour te connecter.'})
         if read:
+            if path in ('/api/communes', '/api/communes/radius'):
+                return self.reply(200, commune_results(path, urlsplit(self.path).query))
             if path == MAC_LAUNCHER_URL and recovery_options(app):
                 return self.reply(200, mac_launcher_zip(app.store.directory, self.server.server_port),
                                   'application/zip', {'Content-Disposition': 'attachment; filename="Relancer-Radar.zip"'})

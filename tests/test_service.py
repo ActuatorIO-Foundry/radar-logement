@@ -109,6 +109,22 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.request('PUT', '/api/settings', {'budgetMax': 650})[0], 400)
         self.assertEqual(self.request('GET', '/api/settings')[2]['budgetTarget'], 700)
 
+    def test_commune_search_and_radius_use_insee_codes(self):
+        hits = self.request('GET', '/api/communes?q=83190')[2]['communes']
+        self.assertIn('83090', [town['code'] for town in hits])
+        center = '/api/communes/radius?code=83090&km='
+        exact = self.request('GET', center + '0')
+        self.assertEqual(exact[0], 200)
+        self.assertEqual([x['name'] for x in exact[2]['communes']], ['Ollioules'])
+        nearby = self.request('GET', center + '15')[2]
+        self.assertIn('Toulon', [town['name'] for town in nearby['communes']])
+        self.assertEqual(nearby['total'], len(nearby['communes']))
+        self.assertEqual(self.request('GET', center + '51')[0], 400)
+        self.assertEqual(self.request('GET', '/api/communes/radius?code=XXXXX&km=5')[0], 400)
+        self.assertEqual(self.request('GET', '/api/communes?q=Rennes&q=Lyon')[0], 400)
+        self.app.token = 'test'
+        self.assertEqual(self.request('GET', '/api/communes?q=Rennes')[0], 401)
+
     def test_run_lock_events_metrics_and_rotation(self):
         self.store.update_settings({'communes': ['Ollioules']})
         status, headers, run = self.request('POST', '/api/runs', {})
