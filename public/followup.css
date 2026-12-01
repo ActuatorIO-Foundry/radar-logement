@@ -1,0 +1,38 @@
+.followup-form {
+  margin-block: 1.25rem 0;
+  padding-block: 0.3rem 0.25rem;
+  border-top: 1px solid var(--line, #d4dfd7);
+}
+.followup-form h3 { margin: 0.85rem 0; }
+.followup-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr));
+  gap: 0.65rem 1rem;
+}
+.followup-field {
+  display: grid;
+  gap: 0.3rem;
+  margin-bottom: 0.65rem;
+  min-width: 0;
+  font-weight: 600;
+}
+.followup-field :is(input, textarea, select) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 0.52rem 0.65rem;
+  color: inherit;
+  background: var(--surface, #fff);
+  border: 1px solid var(--line, #c4d2c8);
+  border-radius: 0.45rem;
+  font: inherit;
+  font-weight: 400;
+}
+.followup-field textarea { resize: vertical; }
+.followup-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem 0.85rem;
+}
+.followup-feedback { font-size: 0.9rem; }

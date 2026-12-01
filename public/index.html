@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#173b36" />
+    <title>Radar Logement · Recherche locative</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/followup.css" />
+    <link rel="stylesheet" href="/compare.css" />
+    <script defer src="/followup.js"></script>
+    <script defer src="/compare.js"></script>
+    <script defer src="/manual.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#contenu">Aller au contenu</a>
+    <div class="shell">
+      <aside class="rail" aria-label="Navigation principale">
+        <a class="brand" href="#veille" aria-label="Radar logement, accueil">
+          <svg class="brand-mark" viewBox="0 0 42 42" aria-hidden="true">
+            <rect x="1" y="1" width="40" height="40" rx="12" fill="#e1ae78" />
+            <circle cx="21" cy="21" r="13" fill="none" stroke="#244438" stroke-width="1.5" />
+            <circle cx="21" cy="21" r="8" fill="none" stroke="#244438" stroke-width="1.5" />
+            <path d="M21 21 32 10" stroke="#244438" stroke-width="2.5" />
+            <circle cx="21" cy="21" r="2.6" fill="#244438" />
+          </svg>
+          <span>Radar <strong>logement</strong></span>
+        </a>
+        <nav id="navigation"></nav>
+        <div class="workplace">
+          <span class="work-icon" aria-hidden="true">⌖</span>
+          <div><span>Périmètre de recherche</span><strong id="rail-area">À configurer</strong></div>
+        </div>
+      </aside>
+      <main id="contenu" tabindex="-1">
+        <div id="notice" role="status" aria-live="polite"></div>
+        <div id="view"><div class="loading" role="status">Chargement du dossier…</div></div>
+        <noscript>
+          <p>Activez JavaScript pour consulter les annonces, lancer une recherche et modifier votre profil.</p>
+        </noscript>
+      </main>
+    </div>
+    <dialog id="detail-dialog" aria-labelledby="dialog-title">
+      <div class="dialog-body" id="dialog-content"></div>
+      <button class="secondary dialog-close" id="dialog-close" type="button">Fermer</button>
+    </dialog>
+    <div id="announcer" class="sr" role="status" aria-live="polite"></div>
+  </body>
+</html>
