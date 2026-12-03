@@ -181,6 +181,8 @@ const filters = { live: defaultFilters(), baseline: { ...defaultFilters(), statu
 const ui = {
   data: null,
   pendingRun: false,
+  pendingClear: false,
+  searchRevision: 0,
   pendingSettings: false,
   loginRequired: false,
   error: '',
@@ -290,8 +292,10 @@ function renderNotice() {
   }
 }
 async function refresh() {
+  const revision = ui.searchRevision;
   try {
     const data = await api('/api/state');
+    if (revision !== ui.searchRevision) return false;
     if (!Array.isArray(data.listings) || !Array.isArray(data.runs) || !data.settings)
       throw new Error('Le serveur n’a pas fourni le dossier complet.');
     ui.data = data;
@@ -303,6 +307,7 @@ async function refresh() {
     schedulePoll();
     return true;
   } catch (error) {
+    if (revision !== ui.searchRevision) return false;
     ui.loginRequired = error.status === 401;
     ui.error =
       (ui.data
@@ -324,8 +329,10 @@ function schedulePoll() {
     );
 }
 async function poll(id) {
+  const revision = ui.searchRevision;
   try {
     const result = await api('/api/runs/' + encodeURIComponent(id));
+    if (revision !== ui.searchRevision) return;
     const run = result.run || result;
     if (!run?.status) throw new Error('Le suivi de la recherche est incomplet.');
     ui.pollErrors = 0;
@@ -342,6 +349,7 @@ async function poll(id) {
     render();
     schedulePoll();
   } catch (error) {
+    if (revision !== ui.searchRevision) return;
     ui.pollErrors++;
     ui.loginRequired = error.status === 401;
     ui.error = 'Le suivi de la recherche est momentanément indisponible. ' + errorMessage(error);
@@ -354,7 +362,7 @@ async function poll(id) {
   }
 }
 async function startRun() {
-  if (ui.pendingRun || activeRun() || !ui.data || !list(ui.data.settings?.communes).length) return;
+  if (ui.pendingClear || ui.pendingRun || activeRun() || !ui.data || !list(ui.data.settings?.communes).length) return;
   ui.pendingRun = true;
   ui.message = '';
   ui.error = '';
@@ -379,6 +387,43 @@ async function startRun() {
     schedulePoll();
   }
 }
+async function clearSearch() {
+  if (!ui.data || ui.pendingClear || ui.pendingRun || activeRun()) return;
+  ui.pendingClear = true;
+  ui.message = '';
+  ui.error = '';
+  render();
+  try {
+    const counts = await api('/api/search/clear', 'POST', { confirm: true });
+    ui.searchRevision++;
+    clearTimeout(ui.pollTimer);
+    ui.localRun = null;
+    ui.openHistory.clear();
+    ui.lastOpened = null;
+    filters.live = defaultFilters();
+    ui.data = null;
+    const numberOf = (n, singular, plural) => n + ' ' + (n === 1 ? singular : plural);
+    ui.message = numberOf(counts.clearedRuns, 'recherche effacée', 'recherches effacées') + ' · ' +
+      numberOf(counts.clearedListings, 'annonce effacée', 'annonces effacées') + ' · ' +
+      numberOf(counts.keptFollowed, 'annonce collectée avec suivi conservée', 'annonces collectées avec suivi conservées') + '.';
+    if (await refresh()) {
+      window.RadarCompare?.sync(ui.data.listings);
+    } else {
+      ui.error = 'Effacement enregistré. ' + ui.error;
+    }
+  } catch (error) {
+    if (error.status === 409) await refresh();
+    ui.loginRequired = error.status === 401;
+    ui.error = error.status === 404 ? 'Redémarrez Radar avec la dernière version pour effacer votre recherche.' :
+      'Effacement impossible. ' + errorMessage(error);
+  } finally {
+    ui.pendingClear = false;
+    render();
+    announce(ui.error || ui.message);
+    const target = $('#view [data-action="clear-search"]:not(:disabled)') || $('#view [data-action="start"]:not(:disabled)') || $('#contenu');
+    target.focus({preventScroll: true});
+  }
+}
 function header(kicker, title, subtitle, button = '') {
   return (
     '<header class="page-head"><div><p class="eyebrow">' +
@@ -396,12 +441,23 @@ function runButton() {
   const busy = ui.pendingRun || Boolean(activeRun());
   return (
     '<button type="button" class="primary" data-action="start" ' +
-    (busy || !list(ui.data?.settings?.communes).length ? 'disabled' : '') +
+    (busy || ui.pendingClear || !list(ui.data?.settings?.communes).length ? 'disabled' : '') +
     '>' +
     icon(busy ? 'activity' : 'play') +
     (ui.pendingRun ? 'Démarrage…' : busy ? 'Recherche en cours' : 'Lancer une recherche') +
     '</button>'
   );
+}
+function searchActions() {
+  const hasResults = latestRuns().length || ui.data.listings.some(row =>
+    row.origin === 'live' && (!row.followup?.stage || row.followup.stage === 'new') &&
+    !row.followup?.note && !row.followup?.visitDate);
+  if (!hasResults) return runButton();
+  const busy = ui.pendingRun || activeRun();
+  return '<div class="btns">' + runButton() + '<button type="button" class="secondary" data-action="clear-search" ' +
+    'aria-haspopup="dialog" aria-controls="clear-search-dialog" ' +
+    (busy ? 'disabled title="Attendez la fin de la recherche pour l’effacer."' : ui.pendingClear ? 'disabled' : '') +
+    '>' + (ui.pendingClear ? 'Effacement…' : 'Effacer la recherche') + '</button></div>';
 }
 function renderNav() {
   const counts = ui.data
@@ -752,6 +808,80 @@ function paintResults() {
       : '');
   window.RadarCompare?.sync(ui.data.listings);
 }
+// Verified public rental result pages. SeLoger's opaque place IDs belong to the publisher.
+// Qualified names use the same INSEE labels as the effective search perimeter (including its radius).
+const localPortalPages = new Map([
+  ["Bandol", 'bandol-83150', 'ad08fr34250'],
+  ["Le Beausset", 'le-beausset-83330', 'ad08fr34257'],
+  ["Belgentier", 'belgentier-83210', 'ad08fr34258'],
+  ["Bormes-les-Mimosas", 'bormes-les-mimosas-83230', 'ad08fr34260'],
+  ["La Cadière-d'Azur", 'la-cadiere-d-azur-83740', 'ad08fr34267'],
+  ["Carnoules", 'carnoules-83660', 'ad08fr34273'],
+  ["Carqueiranne", 'carqueiranne-83320', 'ad08fr34274'],
+  ["Le Castellet (INSEE 83035)", 'le-castellet-83330', 'ad08fr34275'],
+  ["La Crau", 'la-crau-83260', 'ad08fr34287'],
+  ["Cuers", 'cuers-83390', 'ad08fr34289'],
+  ["Évenos", 'evenos-83330', 'ad08fr34293'],
+  ["La Farlède", 'la-farlede-83210', 'ad08fr34294'],
+  ["La Garde (INSEE 83062)", 'la-garde-83130', 'ad08fr34302'],
+  ["Garéoult", 'gareoult-83136', 'ad08fr34304'],
+  ["Hyères", 'hyeres-83400', 'ad08fr34309'],
+  ["La Londe-les-Maures", 'la-londe-les-maures-83250', 'ad08fr34311'],
+  ["Méounes-lès-Montrieux", 'meounes-les-montrieux-83136', 'ad08fr34317'],
+  ["Néoules", 'neoules-83136', 'ad08fr34328'],
+  ["Ollioules", 'ollioules-83190', 'ad08fr34330'],
+  ["Pierrefeu-du-Var", 'pierrefeu-du-var-83390', 'ad08fr34331'],
+  ["Pignans", 'pignans-83790', 'ad08fr34332'],
+  ["Le Pradet", 'le-pradet-83220', 'ad08fr34338'],
+  ["Puget-Ville", 'puget-ville-83390', 'ad08fr34340'],
+  ["Le Revest-les-Eaux", 'le-revest-les-eaux-83200', 'ad08fr34343'],
+  ["Rocbaron", 'rocbaron-83136', 'ad08fr34346'],
+  ["Sainte-Anastasie-sur-Issole", 'sainte-anastasie-sur-issole-83136', 'ad08fr34351'],
+  ["Saint-Cyr-sur-Mer", 'saint-cyr-sur-mer-83270', 'ad08fr34352'],
+  ["Sanary-sur-Mer", 'sanary-sur-mer-83110', 'ad08fr34364'],
+  ["La Seyne-sur-Mer", 'la-seyne-sur-mer-83500', 'ad08fr34367'],
+  ["Signes", 'signes-83870', 'ad08fr34368'],
+  ["Six-Fours-les-Plages", 'six-fours-les-plages-83140', 'ad08fr34370'],
+  ["Solliès-Pont", 'sollies-pont-83210', 'ad08fr34371'],
+  ["Solliès-Toucas", 'sollies-toucas-83210', 'ad08fr34372'],
+  ["Solliès-Ville", 'sollies-ville-83210', 'ad08fr34373'],
+  ["Toulon", 'toulon-83000', 'ad08fr34378'],
+  ["La Valette-du-Var", 'la-valette-du-var-83160', 'ad08fr34385'],
+  ["Saint-Mandrier-sur-Mer", 'saint-mandrier-sur-mer-83430', 'ad08fr34394'],
+].map(([town, locality, id]) => [normalize(town), {locality, id}]));
+let selectedPortalTown = '';
+
+function portalLinks(town) {
+  const local = localPortalPages.get(normalize(town));
+  const leboncoin = local
+    ? 'https://www.leboncoin.fr/cl/locations/cp_' + local.locality.replace(/-(\d{5})$/, '_$1')
+    : 'https://www.leboncoin.fr/c/locations';
+  const seloger = local
+    ? 'https://www.seloger.com/recherche/location/immobilier/provence-alpes-cote-d-azur/' + local.locality + '/' + local.id
+    : 'https://www.seloger.com/recherche/location/immobilier/france/ad02fr1';
+  return '<p class="hint">' +
+    (local ? 'Locations à ' + safe(town.replace(/ \(INSEE [0-9A-Z]{5}\)$/, '')) + '. Affinez les critères sur chaque site.' :
+      'Recherche nationale. Choisissez ' + (town ? safe(town) : 'votre commune') + ' sur le portail.') +
+    '</p><div class="btns"><a class="secondary" target="_blank" rel="noopener noreferrer" href="' + leboncoin +
+    '">Leboncoin ' + icon('open') + '</a><a class="secondary" target="_blank" rel="noopener noreferrer" href="' +
+    seloger + '">SeLoger ' + icon('open') + '</a></div>';
+}
+
+function manualPortals(cities) {
+  const town = cities.includes(selectedPortalTown) ? selectedPortalTown : cities[0] || '';
+  return '<section class="panel"><div class="panel-head"><h2>Consulter Leboncoin et SeLoger</h2></div>' +
+    '<div class="form-section"><p class="desc">Ouvrez ces portails pour chercher vous-même. Pour garder une annonce dans Radar, utilisez « Ajouter une annonce » et collez son lien.</p>' +
+    (cities.length ? '<label class="form-field"><span>Commune suivie</span><select id="portal-town">' +
+      options(cities.map(city => [city, city]), town) + '</select></label>' : '') +
+    '<div id="portal-links">' + portalLinks(town) + '</div></div></section>';
+}
+
+document.addEventListener('change', (event) => {
+  if (event.target.id !== 'portal-town') return;
+  selectedPortalTown = event.target.value;
+  $('#portal-links').innerHTML = portalLinks(selectedPortalTown);
+});
+
 function dashboard() {
   const data = ui.data,
     s = data.settings,
@@ -759,14 +889,16 @@ function dashboard() {
   const cities = list(s.communes);
   if (!data.listings.some(row => inView(row, 'live')) && !latestRuns().length) {
     return header('Recherche locative', 'Veille immobilière', 'Retrouvez ici les annonces comparées à votre profil.') +
-      '<section class="onboarding panel"><div><p class="eyebrow">Première recherche</p><h2>Où souhaitez-vous habiter&nbsp;?</h2>' +
-      '<p>Choisissez vos communes, votre budget et vos critères. Une recherche consulte les sources configurées et indique les informations à confirmer pour chaque logement.</p>' +
+      '<section class="onboarding panel"><div><h2>' + (cities.length ? 'Votre périmètre est prêt' : 'Où souhaitez-vous habiter&nbsp;?') + '</h2>' +
+      (cities.length ? '<p>Lancez une recherche pour retrouver ici les annonces comparées à votre profil.</p>' :
+        '<p>Choisissez vos communes et vos critères pour lancer votre première recherche.</p>') +
       '<div class="btns">' + (cities.length ? runButton() : '') +
       '<a class="' + (cities.length ? 'secondary' : 'primary') + '" href="#reglages">' +
       icon('tune') + (cities.length ? 'Modifier mon profil' : 'Configurer mon profil') + '</a>' + addListingButton +
       '</div></div><aside><span>Périmètre enregistré</span><strong>' + safe(cities.length ? cities.join(', ') : 'Aucune commune choisie') +
       '</strong><span>Budget mensuel cible</span><strong>' + safe(money(s.budgetTarget)) + '</strong></aside></section>' +
-      (hasArchive() ? '<a class="link" href="#dossier">Consulter les annonces archivées ' + icon('arrow') + '</a>' : '');
+      (hasArchive() ? '<a class="link" href="#dossier">Consulter les annonces archivées ' + icon('arrow') + '</a>' : '') +
+      manualPortals(cities);
   }
   return (
     header(
@@ -776,7 +908,7 @@ function dashboard() {
         ' communes suivies · Budget cible ' +
         money(s.budgetTarget) +
         ' par mois.',
-      runButton(),
+      searchActions(),
     ) +
     networkHelp(latestRuns()[0]) +
     '<div class="metric-grid">' +
@@ -789,7 +921,8 @@ function dashboard() {
     metric('Exigences remplies', open.filter(row => row.match?.status === 'candidate' && row.status === 'candidate').length) +
     '</div>' +
     runTile() +
-    listingsPanel('live')
+    listingsPanel('live') +
+    manualPortals(cities)
   );
 }
 function baseline() {
@@ -924,7 +1057,7 @@ function journal() {
       'Suivi d’exécution',
       'Journal des recherches',
       'Horaires affichés à l’heure de Paris. Ouvrez une recherche pour consulter ses étapes.',
-      runButton(),
+      searchActions(),
     ) +
     networkHelp(runs[0]) +
     '<section class="panel"><div class="panel-head"><h2>Historique</h2><span class="hint">' +
@@ -1512,6 +1645,17 @@ document.addEventListener('click', (event) => {
     case 'start':
       startRun();
       break;
+    case 'clear-search': {
+      if (!ui.data?.capabilities?.clearSearch) {
+        ui.error = 'Redémarrez le serveur Radar pour activer l’effacement. Sur Mac, ouvrez Radar.command.';
+        renderNotice();
+        break;
+      }
+      const dialog = $('#clear-search-dialog');
+      dialog.returnValue = 'cancel';
+      dialog.showModal();
+      break;
+    }
     case 'reset':
       filters[origin] = { ...defaultFilters(), status: 'all' };
       render();
@@ -1522,12 +1666,16 @@ document.addEventListener('click', (event) => {
 
   }
 });
+$('#clear-search-dialog').addEventListener('close', event => {
+  if (event.currentTarget.returnValue === 'clear') clearSearch();
+});
 $('#dialog-close').addEventListener('click', closeDetail);
 $('#detail-dialog').addEventListener('close', restoreDetailFocus);
 $('#detail-dialog').addEventListener('click', (event) => {
   if (event.target === $('#detail-dialog')) closeDetail();
 });
 window.addEventListener('hashchange', () => {
+  if ($('#clear-search-dialog').open) $('#clear-search-dialog').close('cancel');
   if ($('#detail-dialog').open) closeDetail();
   render();
   if (location.hash !== '#contenu') window.scrollTo(0, 0);

@@ -47,6 +47,17 @@
       <div class="dialog-body" id="dialog-content"></div>
       <button class="secondary dialog-close" id="dialog-close" type="button">Fermer</button>
     </dialog>
+    <dialog id="clear-search-dialog" aria-labelledby="clear-search-title" aria-describedby="clear-search-description">
+      <form method="dialog" class="dialog-body">
+        <h2 id="clear-search-title">Effacer la recherche&nbsp;?</h2>
+        <p id="clear-search-description">Cette action efface tout l’historique des recherches et les annonces collectées sans suivi personnel. Elle est définitive.</p>
+        <p>Vous gardez votre profil, les annonces ajoutées à la main et les logements avec un favori, une note, une visite ou une autre étape de suivi.</p>
+        <div class="btns">
+          <button type="submit" class="secondary" value="cancel" autofocus>Annuler</button>
+          <button type="submit" class="primary confirm-clear" value="clear">Confirmer l’effacement</button>
+        </div>
+      </form>
+    </dialog>
     <div id="announcer" class="sr" role="status" aria-live="polite"></div>
   </body>
 </html>

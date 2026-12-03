@@ -784,6 +784,11 @@ dialog h2 {
 dialog .dialog-close {
   margin: 0 24px 20px;
 }
+#clear-search-dialog { max-width: 32rem; }
+#clear-search-dialog .dialog-body { padding: clamp(16px, 4vw, 26px); }
+#clear-search-dialog h2 { margin-top: 0; }
+#clear-search-dialog .btns { margin-top: 20px; justify-content: flex-end; }
+#clear-search-dialog .confirm-clear { background: #8d352b; border-color: #8d352b; }
 dl {
   display: grid;
   grid-template-columns: minmax(125px, 39%) 1fr;
