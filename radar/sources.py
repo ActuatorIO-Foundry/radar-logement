@@ -116,6 +116,7 @@ class Publisher:
     name: str
     domain: str
     detail: str
+    manual_only: bool = False
 
 
 # An exact domain (and its www alias) is used. New publishers require explicit review.
@@ -137,9 +138,9 @@ PUBLISHERS = (
     Publisher("Laforêt", "laforet.com", r"/agence-immobiliere/[^/]+/louer/[^/]+/[^/]+-\d+/?$"),
     Publisher("Citya", "citya.com", r"/annonces/location/(?:appartement|maison)/[^/]+/[^/]+/?$"),
     Publisher("Century 21", "century21.fr", r"/trouver_logement/detail/\d+/?$"),
-    Publisher("SeLoger", "seloger.com", r"/(?:annonce/[^?]+|annonces/locations/.+\.htm)/?$"),
+    Publisher("SeLoger", "seloger.com", r"/(?:annonce/[^?]+|annonces/locations/.+\.htm)/?$", manual_only=True),
     Publisher("Logic-Immo", "logic-immo.com", r"/(?:detail-annonce/location/.+|annonce/.+)/?$"),
-    Publisher("Leboncoin", "leboncoin.fr", r"/ad/locations/\d+/?$"),
+    Publisher("Leboncoin", "leboncoin.fr", r"/ad/locations/\d+/?$", manual_only=True),
     Publisher("Bien’ici", "bienici.com", r"/annonce/location/.+/[^/]+/?$"),
     Publisher("ParuVendu", "paruvendu.fr", r"/immobilier/location/(?:appartement|maison)/[\w-]+/?$"),
     Publisher("PAP", "pap.fr", r"/annonces/[^/]+-r\d+/?$"),

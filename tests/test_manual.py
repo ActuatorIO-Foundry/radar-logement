@@ -20,6 +20,16 @@ class ManualListingTests(unittest.TestCase):
     def add(self, **fields):
         return add_manual(self.store, {**self.base, **fields})
 
+    def test_manual_portals_accept_personal_entries_without_a_network_request(self):
+        examples = ("https://www.leboncoin.fr/ad/locations/999999999", "https://www.seloger.com/annonce/location/exemple")
+        with patch("radar.public_http._connection") as connect:
+            for url in examples:
+                row, created = self.add(url=url)
+                self.assertTrue(created)
+                self.assertEqual(row["url"], url)
+                self.assertEqual(row["verification"], "manual")
+            connect.assert_not_called()
+
     def test_local_capture_and_profile_with_parking_extra(self):
         self.store.update_settings({"criteria": {"parking": "closed", "amenities": ["dishwasher"]}})
         with patch("socket.getaddrinfo", side_effect=AssertionError("unexpected network call")):

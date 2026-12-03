@@ -8,7 +8,7 @@ from unittest.mock import patch
 from radar import discover as crawler
 from radar import public_http
 from radar.public_http import AccessError, Reply, Rules
-from radar.sources import CATALOGUES, EAST_AGENCIES, is_detail, regional_group
+from radar.sources import CATALOGUES, EAST_AGENCIES, is_detail, publisher, regional_group
 from radar.seed import default_settings
 from radar.store import Store
 
@@ -160,6 +160,36 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(crawler.inspect_listing(DETAIL)["outcome"], "unverified")
         with patch.object(crawler, "read_page", side_effect=AccessError("HTTP 410", "unavailable")):
             self.assertEqual(crawler.inspect_listing(DETAIL)["outcome"], "unavailable")
+
+    def test_manual_portals_block_direct_automatic_reads_including_robots(self):
+        examples = {"leboncoin.fr": "/ad/locations/999999999", "seloger.com": "/annonce/location/exemple"}
+        for domain, path in examples.items():
+            for prefix in ("", "www."):
+                host = prefix + domain
+                url = "https://" + host + path
+                with self.subTest(host=host), patch.object(public_http, "_request") as fetch, patch.object(public_http, "_connection") as connect:
+                    self.assertTrue(is_detail(url))
+                    self.assertTrue(publisher(url).manual_only)
+                    for target in (url, "https://" + host + "/robots.txt"):
+                        with self.assertRaises(AccessError) as denial:
+                            public_http.read_page(target)
+                        self.assertEqual(denial.exception.outcome, "blocked")
+                    self.assertEqual(crawler.inspect_listing(url)["outcome"], "blocked")
+                    with self.assertRaises(AccessError):
+                        public_http.check_source_connection(host)
+                    fetch.assert_not_called()
+                    connect.assert_not_called()
+
+    def test_redirect_to_manual_portal_stops_before_request_or_robot_rules(self):
+        for portal in ("www.leboncoin.fr", "seloger.com"):
+            redirected = Reply(DETAIL, 302, {"Location": "https://" + portal + "/annonce"}, "")
+            with self.subTest(host=portal), patch.object(public_http, "_rules", return_value=Rules("")) as rules, \
+                    patch.object(public_http, "_request", return_value=redirected) as fetch:
+                with self.assertRaises(AccessError) as denial:
+                    public_http.read_page(DETAIL)
+                self.assertEqual(denial.exception.outcome, "blocked")
+                rules.assert_called_once_with("www.dufour.immo")
+                fetch.assert_called_once_with(DETAIL, public_http.BODY_LIMIT, rules.return_value.delay)
 
     def test_dns_failure_survives_robots_cache_and_preserves_backoff(self):
         host = "www.dufour.immo"

@@ -39,6 +39,9 @@ def safe_url(url):
         p = urlsplit(url)
         if p.scheme != "https" or p.username is not None or p.password is not None or p.port not in (443, None) or p.hostname not in HOSTS:
             raise AccessError("Hôte, protocole ou port hors périmètre.")
+        source = HOSTS[p.hostname]
+        if source.manual_only:
+            raise AccessError(f"{source.name} se consulte manuellement. Vous pouvez ajouter l’annonce dans Radar.", "blocked")
         if re.search(r"[\x00-\x1f\\\x7f]", unquote(p.path + p.query)) or ".." in unquote(p.path).split("/"):
             raise AccessError("Chemin invalide.")
     except ValueError as exc:
