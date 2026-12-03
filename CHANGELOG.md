@@ -1,5 +1,13 @@
 # Historique des versions
 
+## 1.4.0 · 3 décembre 2026
+
+- Toute la sélection géographique est programmée à chaque recherche. Le journal permet de voir, commune par commune, quels catalogues ont été tentés ou lus et combien de logements ont été vérifiés.
+- Cinq secteurs du Var peuvent être prévisualisés et ajustés. Dans un rayon, chaque commune peut être exclue ou réintégrée.
+- Les adresses Century 21 des communes composées ont été corrigées. Les erreurs 410 sur un catalogue et le retrait d’une annonce individuelle sont suivis séparément. Radar détaille les zéros explicites, les doublons, les fiches hors zone et les pages sans lien identifiable.
+- Huit éditeurs ont été ajoutés dans le Var. Les catalogues d’AID et de Fidès et les recherches communales de LeSiteImmo complètent le parcours.
+- Les fiches déjà lues sont toutes prises en compte lors du classement. Le contrôle des loyers, du nombre de chambres et des dimensions du garage tient compte des critères réellement sélectionnés.
+
 ## 1.3.0 · 3 décembre 2026
 
 - Dans la veille ou le journal, « Effacer la recherche » permet de repartir avec un historique vide. Les réglages, les annonces ajoutées à la main et les logements avec un suivi personnel sont conservés.
