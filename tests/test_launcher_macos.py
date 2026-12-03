@@ -62,6 +62,61 @@ with Path('.local/data/.instance.lock').open('a+b') as handle:
 
 
 class MacLauncherTest(unittest.TestCase):
+    def test_upgrading_this_checkout_requires_same_owner_twice_and_no_active_search(self):
+        health = dict(HEALTH, version='1.1.1')
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            store = Store(data, [], default_settings())
+            owner = (99, None, data)
+            for owners, active, expected in (([owner, owner], False, None),
+                                             ([owner, None], False, 'changé'),
+                                             ([owner], True, 'recherche'),
+                                             ([None], False, 'Ctrl.C')):
+                with self.subTest(owners=owners, active=active), \
+                     patch.object(launcher, '__version__', '1.2.0'), \
+                     patch.object(launcher, 'read_local', side_effect=[health, {'active': active}]), \
+                     patch.object(launcher, 'preview_owner', return_value=None), \
+                     patch.object(launcher, 'native_owner', side_effect=owners), \
+                     patch.object(launcher, 'lsof', return_value=[]), \
+                     patch.object(launcher, 'terminal_site') as network, \
+                     patch.object(launcher.os, 'kill') as stop:
+                    if expected:
+                        with self.assertRaisesRegex(RuntimeError, expected):
+                            launcher.prepare(9876, data)
+                        stop.assert_not_called()
+                    else:
+                        launcher.prepare(9876, data)
+                        stop.assert_called_once_with(99, launcher.signal.SIGINT)
+                    network.assert_not_called()
+            store.update_settings({'communes': ['Nantes']})
+            run = store.create_run()
+            with patch.object(launcher, '__version__', '1.2.0'), \
+                 patch.object(launcher, 'read_local', side_effect=[health, {'active': False}]), \
+                 patch.object(launcher, 'preview_owner', return_value=None), \
+                 patch.object(launcher, 'native_owner', return_value=owner), \
+                 patch.object(launcher.os, 'kill') as stop:
+                with self.assertRaisesRegex(RuntimeError, 'vient de démarrer'):
+                    launcher.prepare(9876, data)
+                self.assertEqual(store.get_run(run['id'])['status'], 'queued')
+                stop.assert_not_called()
+
+    @unittest.skipIf(sys.platform == 'win32', 'Le lanceur macOS utilise flock.')
+    def test_native_identity_requires_exact_command_and_locked_data(self):
+        import fcntl
+        import os
+        command = f'{sys.executable} {launcher.ROOT / "server.py"} --host 127.0.0.1 --port 9876 --open'
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            with (data / '.instance.lock').open('wb') as lock:
+                for args, locked, correct in ((command, False, False), (command + ' --open', True, False),
+                                              (command, True, True)):
+                    if locked:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    with patch.object(launcher, 'lsof', side_effect=[['99'], ['99'], ['n' + str(launcher.ROOT)]]), \
+                         patch.object(launcher.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                             [], 0, stdout=f' {os.getuid()} {args}\n')):
+                        self.assertEqual(launcher.native_owner(9876, data), (99, None, data) if correct else None)
+
     def test_silent_port_is_classified_by_its_listener(self):
         with patch.object(launcher, 'read_local', side_effect=TimeoutError), \
              patch.object(launcher, 'lsof', side_effect=[[], ['99']]), \

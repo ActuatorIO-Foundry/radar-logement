@@ -1,10 +1,11 @@
-"""Reopen Radar, or hand an opted-in local preview to the user's Terminal."""
+"""Reopen Radar, take over an opted-in preview, or reload this checkout after an update."""
 from __future__ import annotations
 
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sqlite3
@@ -13,9 +14,11 @@ import sys
 import tempfile
 import time
 from contextlib import closing, contextmanager
+from functools import partial
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from radar import __version__
 from radar.public_http import AccessError, check_source_connection
 from server import data_directory
 
@@ -60,6 +63,48 @@ def preview_owner(port):
             continue
         if lsof('-a', '-p', pid, '-t', str(data / '.instance.lock')) == [pid]:
             return int(pid), marker, data.resolve()
+    return None
+
+
+def version(value):
+    if isinstance(value, str) and re.fullmatch(r'\d{1,6}\.\d{1,6}\.\d{1,6}', value):
+        return tuple(int(part) for part in value.split('.'))
+    return None
+
+
+def native_owner(port, destination):
+    """Recognize only the idle service started by this checkout's native launcher."""
+    import fcntl
+    lock = destination / '.instance.lock'
+    if not lock.is_file():
+        return None
+    listeners = lsof('-iTCP:' + str(port), '-sTCP:LISTEN', '-t')
+    if len(listeners) != 1 or not listeners[0].isdecimal() or int(listeners[0]) <= 1:
+        return None
+    pid = listeners[0]
+    if lsof('-t', str(lock)) != [pid]:
+        return None
+    if 'n' + str(ROOT) not in lsof('-a', '-p', pid, '-d', 'cwd', '-Fn'):
+        return None
+    try:
+        # macOS ps prints argv with spaces. Match the complete known invocation from main().
+        result = subprocess.run(['/bin/ps', '-ww', '-p', pid, '-o', 'uid=', '-o', 'command='],
+                                capture_output=True, text=True, timeout=3)
+        parts = result.stdout.strip().split(None, 1)
+        executables = (sys.executable, Path(sys.executable).resolve(),
+                       Path(sys.base_prefix) / 'Resources/Python.app/Contents/MacOS/Python')
+        expected = {f'{exe} {ROOT / "server.py"} --host 127.0.0.1 --port {port} --open' for exe in executables}
+        if result.returncode or len(parts) != 2 or parts[0] != str(os.getuid()) or parts[1] not in expected:
+            return None
+        # lsof on macOS reports a blank lock mode even with a real flock. Probe the lock
+        # only after identifying its sole open file holder and close it immediately.
+        with lock.open('rb') as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return int(pid), None, destination
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     return None
 
 
@@ -111,8 +156,17 @@ def prepare(port, destination):
         return
     if health.get('application') != APP:
         raise RuntimeError(f'Le port {port} appartient à un autre service.')
-    owner = preview_owner(port)
+    verify_owner = partial(preview_owner, port)
+    owner = verify_owner()
     metrics = read_local(port, '/api/metrics')
+    running, installed = version(health.get('version')), version(__version__)
+    if not owner and running and installed and running < installed:
+        verify_owner = partial(native_owner, port, destination)
+        owner = verify_owner()
+        if not owner:
+            raise RuntimeError(f"Radar {health['version']} écoute sur le port {port}. "
+                               "Une fois vos recherches terminées, arrêtez Radar avec Ctrl+C dans son Terminal "
+                               f"puis rouvrez Radar.command pour démarrer la version {__version__}.")
     if not owner:
         last = metrics.get('lastRun') or {}
         if (last.get('stats') or {}).get('networkIssue') == 'dns' or 'dns' in str(last.get('error') or '').lower():
@@ -122,8 +176,9 @@ def prepare(port, destination):
         return  # A regular instance supports reopening its existing UI, including its login.
     if metrics.get('active') is not False:
         raise RuntimeError('Le radar effectue une recherche ou son état est inaccessible. Réessayez après sa clôture.')
-    site = terminal_site()
     pid, marker, source = owner
+    message = (f'{terminal_site()} est accessible en HTTPS depuis ce Terminal. Reprise de votre profil…'
+               if marker else f'Mise à jour de Radar {health["version"]} vers {__version__}…')
     if source != destination and destination.exists() and any(destination.iterdir()):
         raise RuntimeError(f'Ce clone utilise déjà un autre profil. Pour reprendre votre recherche, '
                            f'ouvrez le lanceur du dossier {marker.parent.parent}.')
@@ -133,9 +188,9 @@ def prepare(port, destination):
         if db.execute("SELECT 1 FROM runs WHERE status IN ('queued','running') LIMIT 1").fetchone():
             raise RuntimeError('Une recherche vient de démarrer. Réessayez après sa clôture.')
         with stage_profile(source, destination):
-            if preview_owner(port) != owner:
+            if verify_owner() != owner:
                 raise RuntimeError('L’instance du radar a changé. Relancez Radar.command.')
-            print(f'{site} est accessible en HTTPS depuis ce Terminal. Reprise de votre profil…', flush=True)
+            print(message, flush=True)
             os.kill(pid, signal.SIGINT)
             for _ in range(60):
                 if not lsof('-iTCP:' + str(port), '-sTCP:LISTEN', '-t'):
@@ -143,8 +198,8 @@ def prepare(port, destination):
                         break
                 time.sleep(.1)
             else:
-                raise RuntimeError('Le radar reste en cours. Fermez la prévisualisation puis relancez Radar.command.')
-    if marker.is_file() and marker.read_text().strip() == str(pid):
+                raise RuntimeError('Le radar reste en cours. Fermez son Terminal puis relancez Radar.command.')
+    if marker and marker.is_file() and marker.read_text().strip() == str(pid):
         marker.unlink()
 
 
