@@ -18,7 +18,8 @@
     const sources = Array.isArray(settings.geoAreas) ? settings.geoAreas :
       (settings.communes || []).map(name => ({name}));
     const areas = sources.filter(item => item && typeof item.name === 'string').map(makeArea);
-    return {areas, active: areas[0], query: '', results: [], expanded: false,
+    const exclusions = Array.isArray(settings.excludedCommuneCodes) ? new Set(settings.excludedCommuneCodes) : null;
+    return {areas, exclusions, filter: '', active: areas[0], query: '', results: [], expanded: false,
       index: -1, generation: 0, note: '', open: false, allCenters: false, visible: 50};
   };
   function payload(model) {
@@ -36,6 +37,9 @@
       'aria-controls="commune-results" aria-describedby="geo-hint" autocomplete="off" placeholder="Nom, code postal ou département">' +
       '<ul role="listbox" aria-label="Communes proposées" id="commune-results" hidden></ul></div>' +
       '<p class="hint" id="geo-hint">Par exemple Ollioules, 83190 ou 83. Sélectionnez une commune pour régler son rayon.</p>' +
+      '<details class="geo-group"><summary>Ajouter plusieurs communes par secteur</summary>' +
+      '<label class="form-field"><span>Secteur</span><select data-group-select></select></label>' +
+      '<div data-group-choices></div></details>' +
       '<p class="geo-status" data-geo-status role="status" aria-live="polite"></p>' +
       '<div id="geo-centers" data-geo-selection></div><div data-geo-toggle></div><div data-geo-area></div><div data-geo-preview></div>' +
       '<p class="hint geo-attribution">Référentiel 2026 · <a href="/communes-sources.html" target="_blank" rel="noopener noreferrer">Sources géographiques</a></p>';
@@ -46,6 +50,22 @@
     const toggle = host.querySelector('[data-geo-toggle]');
     const editor = host.querySelector('[data-geo-area]');
     const preview = host.querySelector('[data-geo-preview]');
+    const refreshGroups = window.RadarGeoSectors.mount(host.querySelector('.geo-group'), model, api, safe, places => {
+      for (const place of places) {
+        const legacy = model.areas.findIndex(area => !area.code && nameKey(area.name) === nameKey(place.name));
+        const area = makeArea(place);
+        if (legacy < 0) model.areas.push(area);
+        else {
+          if (model.active === model.areas[legacy]) model.active = area;
+          model.areas.splice(legacy, 1, area);
+        }
+        model.exclusions?.delete(place.code);
+      }
+      model.active = model.active || model.areas[0];
+      model.note = places.length + (places.length === 1 ? ' commune ajoutée.' : ' communes ajoutées.');
+      onChange();
+      draw();
+    });
     input.value = model.query;
     function drawResults() {
       const shown = model.expanded && model.results.length > 0;
@@ -62,6 +82,7 @@
       status.textContent = model.note;
     }
     function drawAreas() {
+      refreshGroups();
       const visibleCenters = model.allCenters ? model.areas : model.areas.slice(0, 8);
       if (model.active && !visibleCenters.includes(model.active)) visibleCenters[7] = model.active;
       selection.innerHTML = visibleCenters.map(area => {
@@ -91,11 +112,14 @@
         (area.radiusKm ? '<p class="hint">Distance à vol d’oiseau entre les centres des communes.</p>' : '');
     }
     function drawPreview() {
+      const focusedFilter = preview.contains(document.activeElement) && document.activeElement.matches('[data-preview-filter]');
+      const cursor = focusedFilter ? document.activeElement.selectionStart : null;
       if (!model.areas.length) {
         preview.innerHTML = '<p class="hint">Choisissez une commune pour pouvoir lancer une recherche.</p>';
         return;
       }
       const towns = new Map();
+      const centers = new Set(model.areas.map(id));
       for (const area of model.areas) {
         towns.set(id(area), area);
         for (const item of area.members || []) towns.set(id(item), item);
@@ -103,16 +127,36 @@
       const cities = [...towns.values()].sort((a,b) => a.name.localeCompare(b.name, 'fr'));
       const incomplete = model.areas.some(area => !area.members || area.truncated);
       const errors = model.areas.filter(area => area.failed);
-      const count = cities.length;
+      const omitted = cities.filter(item => !centers.has(id(item)) && model.exclusions?.has(item.code)).length;
+      const count = cities.length - omitted;
       const title = (incomplete ? 'Aperçu partiel · ' : '') + count + ' commune' + (count > 1 ? 's' : '') +
         (incomplete ? ' affichée' : ' couverte') + (count > 1 ? 's' : '');
+      const query = nameKey(model.filter);
+      const matches = cities.filter(item => !query || nameKey([item.name, item.department, item.code, ...item.postcodes].join(' ')).includes(query));
       preview.innerHTML = '<details class="geo-preview"' + (model.open ? ' open' : '') + '><summary>' +
-        safe(title) + '</summary>' + (errors.length ? '<p>Calcul du rayon indisponible pour ' +
+        safe(title) + (omitted ? ' · ' + omitted + (omitted === 1 ? ' exclue' : ' exclues') : '') + '</summary>' + (errors.length ? '<p>Calcul du rayon indisponible pour ' +
           safe(errors.map(geoLabel).join(', ')) + '. <button type="button" class="link" data-retry-geo>Réessayer</button></p>' : '') +
         (model.areas.some(area => area.loading) ? '<p>Calcul des communes du périmètre…</p>' : '') +
         (model.areas.some(area => area.truncated) ? '<p>Le catalogue limite la liste affichée pour ce rayon.</p>' : '') +
-        '<ul>' + cities.slice(0,model.visible).map(item => '<li>' + safe(geoLabel(item)) + '</li>').join('') + '</ul>' +
-        (count > model.visible ? '<button type="button" class="secondary" data-more-geo>Afficher la suite</button>' : '') + '</details>';
+        '<label class="form-field"><span>Filtrer les communes du périmètre</span><input type="search" data-preview-filter ' +
+        'placeholder="Nom ou code postal" value="' + safe(model.filter) + '"></label>' +
+        '<ul class="geo-town-list">' + matches.slice(0,model.visible).map(item => {
+          const anchor = centers.has(id(item));
+          const excluded = model.exclusions?.has(item.code) && !anchor;
+          return '<li><span><strong>' + safe(item.name) + '</strong> <small>' +
+            safe(item.postcodes[0] || item.department) + (anchor ? ' · Point de départ' : excluded ? ' · Exclue' : ' · Dans le rayon') +
+            '</small></span>' + (anchor ? '<button type="button" class="link" data-edit-center="' +
+              safe(model.areas.findIndex(area => id(area) === id(item))) + '" aria-label="' + safe('Régler ' + geoLabel(item)) + '">Régler</button>' :
+              !model.exclusions ? '' : '<button type="button" class="link" data-exclude-code="' +
+              safe(item.code) + '" aria-label="' + safe((excluded ? 'Réintégrer ' : 'Exclure ') + geoLabel(item)) + '">' +
+              (excluded ? 'Réintégrer' : 'Exclure') + '</button>') + '</li>';
+        }).join('') + '</ul>' + (!matches.length ? '<p class="hint">Aucune commune du périmètre ne correspond.</p>' : '') +
+        (matches.length > model.visible ? '<button type="button" class="secondary" data-more-geo>Afficher la suite</button>' : '') + '</details>';
+      if (focusedFilter) {
+        const filter = preview.querySelector('[data-preview-filter]');
+        filter.focus({preventScroll: true});
+        if (cursor !== null) filter.setSelectionRange(cursor, cursor);
+      }
     }
     function draw() { drawResults(); drawAreas(); drawPreview(); }
     const paint = (part = 'all') => {
@@ -175,6 +219,7 @@
           model.note = 'La limite de 250 communes de départ est atteinte.'; drawResults(); return;
         }
         area = makeArea(selected);
+        model.exclusions?.delete(selected.code);
         if (legacy) model.areas.splice(model.areas.indexOf(legacy), 1, area);
         else model.areas.push(area);
         onChange();
@@ -219,8 +264,8 @@
     host.addEventListener('click', ev => {
       const button = ev.target.closest('button');
       if (!button) return;
-      if ('center' in button.dataset) {
-        model.active = model.areas[Number(button.dataset.center)]; drawAreas();
+      if ('center' in button.dataset || 'editCenter' in button.dataset) {
+        model.active = model.areas[Number(button.dataset.center ?? button.dataset.editCenter)]; drawAreas();
         editor.querySelector('select,button')?.focus();
       } else if ('remove' in button.dataset) {
         const index = Number(button.dataset.remove);
@@ -232,6 +277,12 @@
         model.allCenters = !model.allCenters; drawAreas(); toggle.querySelector('button').focus();
       } else if ('identify' in button.dataset) {
         input.value = model.active.name; input.focus(); query(input.value);
+      } else if ('excludeCode' in button.dataset && model.exclusions) {
+        const code = button.dataset.excludeCode;
+        if (model.exclusions.has(code)) model.exclusions.delete(code);
+        else model.exclusions.add(code);
+        model.open = true; onChange(); drawPreview();
+        preview.querySelector('[data-exclude-code="' + code + '"]')?.focus({preventScroll: true});
       } else if ('moreGeo' in button.dataset) {
         model.visible += 50; drawPreview();
         (preview.querySelector('[data-more-geo]') || preview.querySelector('summary')).focus();
@@ -253,6 +304,10 @@
     preview.addEventListener('toggle', ev => {
       if (ev.target.matches('details') && ev.target.isConnected) model.open = ev.target.open;
     }, true);
+    preview.addEventListener('input', ev => {
+      if (!ev.target.matches('[data-preview-filter]')) return;
+      model.filter = ev.target.value; model.visible = 50; model.open = true; drawPreview();
+    });
     for (const area of model.areas) loadRadius(area);
     draw();
   }

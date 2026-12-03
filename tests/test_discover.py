@@ -59,15 +59,19 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(read.call_count, 2)
 
     def test_discovery_for_new_commune_visits_catalogue_and_checks_each_address(self):
-        orpi, century, house = crawler.catalogues("Autres communes", ["Rennes"])
+        starts = crawler.catalogues("Autres communes", ["Rennes"])
+        orpi = "https://www.orpi.com/location-immobiliere-rennes/louer-appartement/"
+        century = "https://www.century21.fr/annonces/location-appartement/v-rennes/"
+        self.assertIn(orpi, starts)
+        self.assertIn(century, starts)
         studio = "https://www.orpi.com/annonce-location-appartement-studio-rennes-exemple-fictif/"
         neighbour = "https://www.century21.fr/trouver_logement/detail/0000000000/"
         detail = "<h1>Studio à louer à Rennes</h1><p>Studio de 29 m², loyer 510 € par mois charges comprises.</p>"
         address = {"@type": "Apartment", "address": {"addressLocality": "Nantes"}}
         pages = {
+            **dict.fromkeys(starts, "<p>Aucune annonce de location disponible.</p>"),
             orpi: f'<a href="{studio}">Studio T1 Rennes</a>',
             century: f'<a href="{neighbour}">Studio</a>',
-            house: "<p>Aucune maison</p>",
             studio: detail,
             neighbour: detail + '<script type="application/ld+json">' + json.dumps(address) + "</script>",
         }
@@ -110,7 +114,7 @@ class DiscoveryTests(unittest.TestCase):
         early = crawler.catalogues("Est", towns, property_type="apartment")[:6]
         self.assertIn("https://www.lesiteimmo.com/louer/appartement/hyeres-83400", early)
         self.assertTrue(any("orpi.com" in url and "la-crau" in url for url in early))
-        self.assertTrue(any("century21.fr" in url and "la-farlede" in url for url in early))
+        self.assertTrue(any("century21.fr" in url and "la%2Bfarlede" in url for url in early))
 
     def test_eastern_catalogues_admit_only_residential_detail_paths(self):
         paths = {

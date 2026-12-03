@@ -7,16 +7,23 @@ import time
 from collections import Counter
 from html import unescape
 from html.parser import HTMLParser
+from itertools import zip_longest
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from .public_http import AccessError, read_page, safe_url
-from . import localities
-from .sources import LOCALITIES, catalogues, city_match, city_name, fold, is_detail, publisher, selected_city, town_label, town_name
+from . import localities, preferences
+from .coverage import direct_catalogue_owners
+from .sources import LOCALITIES, catalogues, city_match, city_name, fold, is_detail, publisher, selected_city, town_catalogues, town_label, town_name
 
-MAX_OFFERS = 27  # per zone, not per commune
+MAX_OFFERS = 27
+MIN_EXTRA_OFFERS = 10
 MAX_PER_CATALOGUE = 8
 ZONE_SECONDS = 100
-_AMOUNT = r"(\d{1,3}(?:[ .\u00a0\u202f]\d{3})+(?:,\d{1,2})?|\d{1,6}(?:[,.]\d{1,2})?)"
+PRICE_PARSER_VERSION = 2
+_AMOUNT = r"(?<![\w.,])(\d{1,3}(?:[ .\u00a0\u202f]\d{3})+(?:,\d{1,2})?|\d{1,6}(?:[,.]\d{1,2})?)"
+_REFERENCE = re.compile(r"\b(?:r[eé]f(?:[eé]rence)?|mandat)\.?\s*(?:n[°ºo]\s*)?[:#=]?\s*(?:[a-z]+[-/]?)?\d[\w/-]*\b", re.I)
+_NON_MONTHLY_UNIT = re.compile(r"\s*(?:(?:charges (?:comprises|incluses)|hors charges|[ch]\.?c\.?)\s*)?"
+                               r"(?:/|par\s+|la\s+|à la\s+)\s*(?:m[²2]|semaine|nuit(?:ée)?|jour(?:née)?|an(?:née)?)\b", re.I)
 _TYPES = {"apartment", "house", "residence", "singlefamilyresidence", "realestatelisting", "product", "accommodation", "room"}
 _GONE = re.compile(r"(?:cette annonce|cette offre|ce bien|ce logement|cet appartement) (?:n est plus (?:disponible|en ligne|diffuse)|a (?:deja )?ete (?:loue|retire|supprime))|annonce (?:expiree|supprimee|desactivee)|ce bien est (?:deja )?loue")
 _CHALLENGE = re.compile(r"just a moment|checking your browser|verify (?:that )?you are human|verifiez que vous etes (?:un )?humain|access denied|attention required . cloudflare|confirmez que vous etes humain")
@@ -273,28 +280,52 @@ def _lease_text(page, url):
     return "\n".join(dict.fromkeys(part for part in (heading, *structured, visible) if part))[:22000]
 
 
+def needs_price_recheck(row):
+    """Revisit legacy Century 21 outliers without inferring their price from the saved digits."""
+    listed = row.get("listedPrice")
+    return (row.get("origin") == "live" and row.get("source") == "Century 21"
+            and row.get("verification") == "active" and not row.get("priceParserVersion")
+            and isinstance(listed, (float, int)) and listed > 20000)
+
+
+def _euro_value(value):
+    if isinstance(value, str) and re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?", value):
+        value = value.replace(".", "")
+    return number(value)
+
+
 def _price(text, item, page, title):
+    # HTML text nodes are joined with spaces. A mandat number directly before a
+    # price (e.g. "Réf : 42 960 €") is not a French thousands group.
+    text = _REFERENCE.sub(" ", text)
+    title = _REFERENCE.sub(" ", title)
     amount = _AMOUNT + r"\s*(?:€|euros?)"
     # Explicit all-inclusive amounts precede base rent and unrelated euro amounts.
     checks = [
         (r"(?:loyer[^€.;]{0,40}charges (?:comprises|incluses)|loyer (?:mensuel )?cc\*?(?:\s*/\s*mois)?)\s*[:=]?\s*" + amount, "CC"),
         (amount + r"\s*(?:(?:/\s*mois|par mois)\s*)?(?:charges (?:comprises|incluses)|c\.?c\.?)\b", "CC"),
+        (r"\bloyer(?: mensuel| par mois)?\s*[:=]?\s*" + amount +
+         r"(?:\s*(?:/\s*mois|par mois))?\s*[.,;–-]?\s*"
+         r"(?:absence de charges?|aucune charge|pas de charges?)(?: locatives?)?\s*"
+         r"(?=$|[,.;!?]|dg\b|dépôt de garantie\b)", "CC"),
         (r"(?:loyer (?:mensuel )?hors charges|loyer de base|loyer (?:mensuel )?hc)\s*[:=]?\s*" + amount, "HC"),
         (amount + r"\s*(?:/\s*mois\s*)?(?:hors charges|h\.?c\.?)\b", "HC"),
         (r"(?:loyer (?:mensuel|par mois)|loyer)\s*[:=]?\s*" + amount, None),
         (amount + r"\s*(?:/\s*mois|par mois|mensuel)", None),
     ]
     for pattern, basis in checks:
-        match = re.search(pattern, text, re.I)
-        if match:
-            return number(match[1]), basis
+        for match in re.finditer(pattern, text, re.I):
+            if not _NON_MONTHLY_UNIT.match(text, match.end()):
+                return _euro_value(match[1]), basis
     for offer in nodes(item.get("offers", [])):
-        if offer.get("priceCurrency", "EUR") == "EUR" and number(offer.get("price")):
-            return number(offer["price"]), None
-    if page.meta.get("product:price:currency", "EUR") == "EUR" and number(page.meta.get("product:price:amount")):
-        return number(page.meta["product:price:amount"]), None
-    match = re.search(amount, title)
-    return (number(match[1]), None) if match else (None, None)
+        if offer.get("priceCurrency", "EUR") == "EUR" and _euro_value(offer.get("price")):
+            return _euro_value(offer["price"]), None
+    if page.meta.get("product:price:currency", "EUR") == "EUR" and _euro_value(page.meta.get("product:price:amount")):
+        return _euro_value(page.meta["product:price:amount"]), None
+    for match in re.finditer(amount, title):
+        if not _NON_MONTHLY_UNIT.match(title, match.end()):
+            return _euro_value(match[1]), None
+    return None, None
 
 
 def _parking(text):
@@ -309,7 +340,7 @@ def _parking(text):
         return "space"
     if re.search(r"\b(?:garage|box)\b", positive):
         return "garage"
-    if re.search(r"\b(?:sans|aucun|pas de) (?:stationnement|parking)|\bstationnement(?:s)? (?:public|dans la rue)", text):
+    if re.search(r"\b(?:sans|aucune?|pas de) (?:place(?:s)? de )?(?:stationnement|parking)\b|\bstationnement(?:s)? (?:public|dans la rue)", text):
         return "none"
     if re.search(r"\b(?:place de (?:parking|stationnement)|parking (?:privatif|prive|en sous sol|en sous terrain)|stationnement privatif)\b", positive):
         return "space"
@@ -387,20 +418,28 @@ def parse_listing(url, html, *, communes=()):
             area = number(measured[1])
     bedrooms = integer(item.get("numberOfBedrooms"), allow_zero=True)
     if bedrooms is None:
-        words = {"une": 1, "deux": 2, "trois": 3, "quatre": 4}
-        m = re.search(r"\b(\d{1,2}|une|deux|trois|quatre) (?:vraies |grandes |belles )?chambres?\b|\b(?:nombre de )?chambres?\s+(\d{1,2})\b", normalized)
-        if m:
-            token = m[1] or m[2]
-            bedrooms = words.get(token) if token in words else int(token)
+        bedrooms = preferences.advertised_bedrooms(normalized)
     floor = _floor(item, normalized)
     is_rent = re.search(r"\b(?:location|louer|loyer|rent|locataire)\b", fold(urlsplit(url).path + " " + text[:2200]))
+    lease_text = _lease_text(page, url)
+    if publisher(url).rental_title_required:
+        # These agencies share a numeric URL format for sales, garages and holiday lets.
+        # Navigation and investment descriptions can mention a rent on all three.
+        heading_text = " ".join(page.title_bits) + " " + meta_title + " " + title
+        headline = fold(heading_text)
+        is_rent = (re.search(r"\b(?:locations?|louer)\b", headline)
+                   and re.search(r"\b(?:appartement|studio|maison|villa|duplex|loft|triplex|[tf][1-9])\b", headline)
+                   and not re.search(r"\bvente\b", headline))
+        if re.search(r"\blocations? (?:de )?(?:vacances|saisonnieres?)\b", headline):
+            lease_text = heading_text + "\n" + lease_text
     dwelling = re.search(r"\b(?:appartement|maison|villa|duplex|studio|triplex|logement|t[1-9]|f[1-9])\b", fold(title + " " + description + " " + body[:550] + " " + unquote(urlsplit(url).path))) or types(item) & {"house", "apartment"}
     evidence = price is not None or area is not None or bedrooms is not None
     outcome = "active" if is_rent and dwelling and evidence and len(body + description) > 45 else "unverified"
     if re.search(r"\b(?:a vendre|vente)\b", fold(title + " " + meta_title)):
         outcome = "unverified"
-    return dict(row, city=city, propertyType=property_type, rooms=rooms, price=price, price_basis=basis, area=area, bedrooms=bedrooms, floor=floor,
-                garage=_parking(normalized), title=title[:350], text=text[:5600], leaseText=_lease_text(page, url), outcome=outcome,
+    return dict(row, city=city, propertyType=property_type, rooms=rooms, price=price, price_basis=basis,
+                priceParserVersion=PRICE_PARSER_VERSION, area=area, bedrooms=bedrooms, floor=floor,
+                garage=_parking(normalized), title=title[:350], text=text[:5600], leaseText=lease_text, outcome=outcome,
                 reason="Fiche locative publiée ; disponibilité à confirmer." if outcome == "active" else "Données insuffisantes pour identifier une fiche locative publiée.")
 
 
@@ -411,12 +450,19 @@ def inspect_listing(url: str, *, communes=()) -> dict:
         if not is_detail(clean_url):
             return dict(row, reason="Source ou chemin de fiche hors périmètre.")
         reply = read_page(clean_url)
-        if urlsplit(reply.url).path.rstrip("/") != urlsplit(clean_url).path.rstrip("/") and is_detail(reply.url):
+        if is_detail(reply.url) and (publisher(reply.url) != publisher(clean_url) or
+                                     urlsplit(reply.url).path.rstrip("/") != urlsplit(clean_url).path.rstrip("/")):
             return dict(row, reason="Redirection vers une fiche différente ; identité à vérifier.")
         if not is_detail(reply.url):
             return dict(row, reason="Redirection vers le catalogue ou l’accueil.")
         return parse_listing(reply.url, reply.body, communes=communes)
     except AccessError as exc:
+        if exc.outcome == "unavailable" and exc.url:
+            target = urlsplit(exc.url)
+            original = urlsplit(url)
+            if publisher(exc.url) != publisher(url) or target.path.rstrip("/") != original.path.rstrip("/"):
+                return dict(row, reason=f"HTTP {exc.status} après redirection vers une autre page ; retrait de la fiche non confirmé.")
+            return dict(row, outcome="unavailable", reason=f"Fiche retirée par l’éditeur (HTTP {exc.status}).")
         return dict(row, outcome=exc.outcome, reason=str(exc))
     except (ValueError, UnicodeError, RecursionError) as exc:
         return dict(row, reason=f"Page illisible ({type(exc).__name__}).")
@@ -457,91 +503,308 @@ def catalogue_links(url, page):
     return details, next_page
 
 
-def discover(zone: str, cities: list[str], log: callable, *, property_type="any") -> tuple[list[dict], list[str]]:
+# Count only messages that explicitly describe this search. A blank catalogue
+# or a page rendered by JavaScript does not establish an empty inventory.
+_EMPTY_CATALOGUE = re.compile(
+    r"^(?:0 (?:bien|annonce|logement|resultat)s?(?: immobilier[e]?s?)?(?: (?:a louer|trouve[e]?s?|"
+    r"correspondant[e]?s?)(?: .{0,70})?)?|aucun[e]? (?:bien|annonce|logement|resultat)s?"
+    r"(?: (?:ne correspond|correspondant|pour|trouve|disponible|a louer|a afficher|a proposer|dans|sur|en location).*?)?)$"
+)
+
+def _empty_orpi_local(url, page):
+    match = re.fullmatch(r"/location-immobiliere-([^/]+)/louer-(?:maison|appartement)/?", urlsplit(url).path)
+    if not match or publisher(url).name != "Orpi":
+        return False
+    town = re.escape(fold(unquote(match[1])))
+    # Orpi prints the local count and immediately follows its local results
+    # heading with the neighbouring municipalities' section when the count is zero.
+    return bool(re.search(rf"\b0 decouvrez tou(?:te)?s nos (?:maisons|appartements) a louer a {town} "
+                          rf"(?:maisons|appartements) a louer dans les communes a proximite d(?:e)? {town}\b",
+                          fold(" ".join(page.words))))
+
+
+def _catalogue_redirect_matches(start, final, page, cities, owner=None):
+    before, after = urlsplit(start), urlsplit(final)
+    if unquote(before.path).rstrip("/") == unquote(after.path).rstrip("/") and before.query == after.query:
+        return True
+    if not after.path.rstrip("/"):
+        return False
+    heading = fold(" ".join(" ".join(parts) for parts in page.headings))
+    town = owner or find_city(unquote(before.path), cities)
+    if town:
+        scope = {fold(town): town}
+        stated = find_city(heading, cities)
+        if not stated or fold(town_name(stated)) != fold(town_name(town)):
+            return False
+        if not selected_city(stated, scope):
+            # A bare homonym can be disambiguated by the final town/postcode route.
+            if stated != town_name(stated) or not selected_city(find_city(unquote(after.path), cities), scope):
+                return False
+    return bool(re.search(r"\b(?:locations?|louer)\b", heading))
+
+
+def scan_catalogue(start, cities, chosen, queued, deferred_urls, quiet, deadline, on_catalogue,
+                   *, owner=None, hinted_cities=None):
+    info = dict(rawLinks=0, newLinks=0, duplicates=0, outside=0, deferredLinks=0, pagesRead=0, ownerLinks=0)
+    candidates, warnings = [], []
+    host = urlsplit(start).hostname
+    if start in deferred_urls:
+        return candidates, dict(info, state="deferred", reason="Catalogue précédemment retiré (HTTP 410), prochain essai après le délai."), warnings
+    if host in quiet:
+        return candidates, dict(info, state="skipped", reason="Source déjà bloquée ou inaccessible lors de cette recherche."), warnings
+    on_catalogue(start, dict(state="attempted"))
+    page_url, explicit_empty, readable = start, False, False
+    try:
+        for _ in range(2):
+            if page_url in deferred_urls:
+                return candidates, dict(info, state="deferred", reason="Page de pagination précédemment retirée."), warnings
+            reply = read_page(page_url)
+            if publisher(reply.url) != publisher(start) or is_detail(reply.url):
+                raise AccessError("La destination n’est plus le catalogue d’origine.")
+            page = Page(reply.body)
+            if _CHALLENGE.search(fold(" ".join(page.title_bits) + " " + " ".join(page.words[:12]))):
+                raise AccessError("Page de contrôle d’accès.", "blocked")
+            if not _catalogue_redirect_matches(page_url, reply.url, page, cities, owner):
+                raise AccessError("Redirection vers une page générale ou un autre périmètre ; catalogue non vérifié.")
+            if re.search(r"\b(?:none|nofollow)\b", page.meta.get("robots", "") + " " + page.meta.get("logementradar", ""), re.I):
+                raise AccessError("L’éditeur interdit le suivi des liens de cette page.", "blocked")
+            info["pagesRead"] += 1
+            explicit_empty |= any(_EMPTY_CATALOGUE.fullmatch(fold(line)) for line in (page.main_lease_words or page.words))
+            if _empty_orpi_local(page_url, page):
+                info["localEmpty"] = True
+            readable |= bool(page.words or page.jsonld)
+            links, following = catalogue_links(reply.url, page)
+            info["rawLinks"] += len(links)
+            for link, label in links:
+                town = find_city(unquote(urlsplit(link).path), cities) or find_city(label, cities)
+                if owner and link not in deferred_urls and (not town or selected_city(town, {fold(owner): owner})):
+                    info["ownerLinks"] += 1
+                if town and city_match(town, chosen) is False:
+                    info["outside"] += 1
+                elif link in deferred_urls:
+                    info["deferredLinks"] += 1
+                elif link in queued:
+                    info["duplicates"] += 1
+                else:
+                    queued.add(link)
+                    candidates.append((link, label))
+                    if hinted_cities is not None and town:
+                        hinted_cities[link] = selected_city(town, chosen)
+                    info["newLinks"] += 1
+            if not following or following == page_url or len(candidates) >= MAX_PER_CATALOGUE or time.monotonic() > deadline:
+                break
+            page_url = following
+    except (AccessError, ValueError, RecursionError) as exc:
+        state, reason = "failed", str(exc)
+        if isinstance(exc, AccessError):
+            if exc.outcome == "unavailable" and exc.url and (
+                    publisher(exc.url) != publisher(page_url) or
+                    urlsplit(exc.url).path.rstrip("/") != urlsplit(page_url).path.rstrip("/") or
+                    urlsplit(exc.url).query != urlsplit(page_url).query):
+                reason = f"HTTP {exc.status} après redirection vers une autre page ; retrait du catalogue non confirmé."
+            elif exc.outcome == "unavailable":
+                state = "gone" if exc.status == 410 else "not_found"
+                reason = "Catalogue retiré (HTTP 410), inventaire inconnu." if state == "gone" else "Page de catalogue introuvable ; inventaire inconnu."
+                if state == "gone":
+                    info["goneUrl"] = page_url
+            elif exc.outcome == "blocked":
+                state = "blocked"
+            if ((exc.outcome == "blocked" and "refusé par robots.txt" not in reason and "suivi des liens" not in reason)
+                    or "réseau" in reason or "Résolution DNS" in reason):
+                quiet.add(host)
+        warnings.append(f"{page_url} : {reason}")
+        return candidates, dict(info, state=state, reason=reason), warnings
+    if info.get("localEmpty"):
+        state, reason = "empty", "L’éditeur annonce zéro résultat pour cette commune. Les suggestions de communes voisines sont comptées séparément."
+    elif candidates:
+        state, reason = "links", f"{len(candidates)} lien(s) nouveau(x)."
+    elif info["duplicates"]:
+        state, reason = "duplicates", "Liens déjà repérés dans un autre catalogue de cette zone."
+    elif info["deferredLinks"]:
+        state, reason = "deferred_links", "Liens vers des fiches récemment retirées ; nouvelle lecture différée."
+    elif info["outside"]:
+        state, reason = "outside", "Les liens identifiés correspondent à des communes hors zone."
+    elif explicit_empty:
+        state, reason = "empty", "L’éditeur indique explicitement zéro résultat sur cette page."
+    elif readable:
+        state, reason = "no_links", "Aucun lien de fiche identifiable sur les pages lues ; inventaire inconnu."
+    else:
+        state, reason = "unreadable", "Page sans contenu locatif lisible ; inventaire inconnu."
+    if state in ("no_links", "unreadable"):
+        warnings.append(f"{start} : {reason}")
+    return candidates, dict(info, state=state, reason=reason), warnings
+
+
+def prioritize_catalogue_links(pools, criteria, recent_checks):
+    """Hints order the finite inspection budget; only a detail page can qualify a listing."""
+    recent = {url: index for index, url in enumerate(recent_checks)}
+    criteria = criteria or {}
+    minimum = criteria.get("minRooms") or 0
+    maximum = criteria.get("maxRooms") or 100
+    bedrooms = criteria.get("minBedrooms") or 0
+    property_type = criteria.get("propertyType", "any")
+
+    def rank(candidate):
+        url, label = candidate
+        hint = fold(label + " " + unquote(urlsplit(url).path))
+        rooms = {int(t or n) for t, n in re.findall(r"\b[tf]\s*([1-9]\d?)\b|\b([1-9]\d?)\s+pieces?\b", hint)}
+        if not rooms and "studio" in hint.split():
+            rooms.add(1)
+        indicators = []
+        if len(rooms) == 1 and (minimum or maximum < 100 or bedrooms):
+            room_count = rooms.pop()
+            if room_count < max(minimum, bedrooms) or room_count > maximum:
+                indicators.append(False)
+            elif room_count > bedrooms:
+                # T2 and two bedrooms is possible, but less promising than an advertised T3.
+                indicators.append(True)
+        if bedrooms:
+            beds = preferences.advertised_bedrooms(hint)
+            if beds is not None:
+                indicators.append(beds >= bedrooms)
+        if property_type in ("house", "apartment"):
+            house = re.search(r"\b(?:maison|villa)\b", hint)
+            flat = re.search(r"\b(?:appartement|studio)\b", hint)
+            if bool(house) != bool(flat):
+                indicators.append(property_type == ("house" if house else "apartment"))
+        tier = 2 if False in indicators else 0 if indicators else 1
+        return (recent.get(url, -1), tier)
+
+    # Alternate catalogues within each priority, so a single agency cannot use up the quota.
+    batches = [sorted(pool, key=rank)[:MAX_PER_CATALOGUE] for pool in pools]
+    ordered = [entry for group in zip_longest(*batches) for entry in group if entry is not None]
+    return [url for url, _ in sorted(ordered, key=rank)]
+
+
+def discover(zone: str, cities: list[str], log: callable, *, property_type="any", criteria=None,
+             recent_checks=(), diagnostics=None, deferred_urls=(), on_catalogue=None,
+             allowed_cities=None) -> tuple[list[dict], list[str]]:
     """Network discovery only. No account, payment, notification or schedule is involved."""
     if not cities:
         return [], ["Aucune commune sélectionnée dans cette zone."]
-    chosen = {fold(c): c for c in cities}
+    allowed = cities if allowed_cities is None else allowed_cities
+    chosen = {fold(c): c for c in allowed}
     starts = catalogues(zone, cities, property_type=property_type)
     if not starts:
         return [], ["Zone de recherche non reconnue."]
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics.update(catalogues={}, retiredListings={}, retiredCatalogues=[], attemptedDetails=[])
+    if on_catalogue is None:
+        on_catalogue = lambda url, state: None
+    deferred_urls = set(deferred_urls)
     warnings, results, pools = [], [], []
-    deadline = time.monotonic() + ZONE_SECONDS
+    catalogue_deadline = time.monotonic() + ZONE_SECONDS
     seen, queued, attempted = set(), set(), set()
-    quiet = set()
+    quiet, visited = set(), set()
+    owners = direct_catalogue_owners(cities, property_type=property_type)
+    hinted_cities = {}
+    town_pools = {city: [] for city in cities}
     for start in starts:
-        if time.monotonic() > deadline or (queued and time.monotonic() > deadline - ZONE_SECONDS * 0.45):
-            warnings.append("Durée limite atteinte pendant les catalogues ; couverture partielle.")
-            break
-        host = urlsplit(start).hostname
-        if host in quiet:
+        on_catalogue(start, {"state": "planned"})
+
+    def visit(start):
+        visited.add(start)
+        owner = owners.get(start)
+        candidates, info, problems = scan_catalogue(start, allowed, chosen, queued, deferred_urls, quiet,
+                                                    catalogue_deadline, on_catalogue, owner=owner, hinted_cities=hinted_cities)
+        diagnostics["catalogues"][start] = info
+        on_catalogue(start, info)
+        if info.get("goneUrl"):
+            diagnostics["retiredCatalogues"].append(info["goneUrl"])
+        warnings.extend(problems)
+        pools.append(candidates)
+        for candidate in candidates:
+            url = candidate[0]
+            town = hinted_cities.get(url, owner if not info.get("localEmpty") else None)
+            if town in town_pools:
+                town_pools[town].append(candidate)
+        log(f"{publisher(start).name} · {info['reason']} · {start}")
+        return info
+
+    # One round per municipality before a second source for the same place.
+    # Keep shared or ambiguous town-name routes unattributed; address evidence on
+    # the detail page may still identify a home in the selected municipality.
+    routes = {}
+    general_domains = set()
+    for city in cities:
+        direct = [url for url in starts if owners.get(url) == city]
+        named = town_catalogues(city, property_type=property_type)
+        general_domains.update(publisher(url).domain for url in named)
+        if not direct:
+            direct = [url for url in starts if url in named]
+        by_source = {}
+        for url in direct:
+            by_source.setdefault(publisher(url).domain, []).append(url)
+        routes[city] = [url for group in zip_longest(*by_source.values()) for url in group if url]
+    covered = set()
+    for route_round in zip_longest(*routes.values()):
+        for city, start in zip(routes, route_round):
+            if not start or city in covered:
+                continue
+            info = diagnostics["catalogues"].get(start) or visit(start)
+            if owners.get(start) == city and (info["state"] == "empty" or
+                    info["state"] in {"links", "duplicates"} and info["ownerLinks"]):
+                covered.add(city)
+
+    # A slow municipal pass must leave time for local agencies. Visit one new
+    # publisher apiece before repeating other routes on a national catalogue.
+    remaining = [url for url in starts if url not in visited]
+    visited_domains = {publisher(url).domain for url in visited if
+                       diagnostics["catalogues"][url]["state"] not in {"deferred", "skipped"}}
+    new_publishers = {}
+    for url in remaining:
+        domain = publisher(url).domain
+        if domain not in visited_domains:
+            new_publishers.setdefault(domain, url)
+    agency_first = [new_publishers[domain] for domain in sorted(new_publishers, key=lambda domain: domain in general_domains)]
+    catalogue_deadline = time.monotonic() + ZONE_SECONDS
+    skipped = 0
+    for start in dict.fromkeys(agency_first + remaining):
+        if visited and time.monotonic() >= catalogue_deadline:
+            info = dict(state="skipped", reason="Délai des catalogues complémentaires atteint.")
+            diagnostics["catalogues"][start] = info
+            on_catalogue(start, info)
+            skipped += 1
             continue
-        page_url = start
-        candidates = []
-        try:
-            for _ in range(2):
-                reply = read_page(page_url)
-                if publisher(reply.url) != publisher(start) or is_detail(reply.url):
-                    raise AccessError("La destination n’est plus le catalogue d’origine.")
-                page = Page(reply.body)
-                if _CHALLENGE.search(fold(" ".join(page.title_bits) + " " + " ".join(page.words[:12]))):
-                    raise AccessError("Page de contrôle d’accès.", "blocked")
-                links, following = catalogue_links(reply.url, page)
-                for link, label in links:
-                    town = find_city(unquote(urlsplit(link).path), cities) or find_city(label, cities)
-                    if town and city_match(town, chosen) is False:
-                        continue
-                    if link not in queued:
-                        candidates.append(link)
-                        queued.add(link)
-                if not following or following == page_url or len(candidates) >= MAX_PER_CATALOGUE or time.monotonic() > deadline:
-                    break
-                page_url = following
-            if not candidates:
-                warnings.append(f"{start} : aucune nouvelle fiche exploitable sur les pages lues ; inventaire inconnu.")
-        except (AccessError, ValueError, RecursionError) as exc:
-            warnings.append(f"{page_url} : {exc}")
-            if isinstance(exc, AccessError) and (exc.outcome == "blocked" or "réseau" in str(exc)):
-                # Do not keep querying a throttled, disallowing or unreachable origin.
-                # A path-specific robots block still allows other paths on this host.
-                if "refusé par robots.txt" not in str(exc):
-                    quiet.add(host)
-        pools.append(candidates[:MAX_PER_CATALOGUE])
-        log(f"{publisher(start).name} · {len(candidates)} lien(s) repéré(s) · {start}")
+        visit(start)
+    if skipped:
+        warnings.append(f"Délai atteint pour {skipped} catalogue(s) complémentaire(s) ; couverture partielle.")
+
+    # Give each batch municipality a chance even when a large regional catalogue
+    # puts all its offers past that catalogue's supplementary quota.
+    first = [prioritize_catalogue_links([pool], criteria, recent_checks)[0] for pool in town_pools.values() if pool]
+    supplementary = prioritize_catalogue_links(pools, criteria, recent_checks)
+    first_urls = set(first)
+    detail_limit = max(MAX_OFFERS, len(first_urls) + MIN_EXTRA_OFFERS)
+    detail_deadline = time.monotonic() + ZONE_SECONDS
     outcomes = Counter()
-    # Interleave publishers so the first agency cannot exhaust the zone's inspection budget.
-    for index in range(MAX_PER_CATALOGUE):
-        for pool in pools:
-            if index >= len(pool):
-                continue
-            if time.monotonic() > deadline or len(attempted) >= MAX_OFFERS:
-                break
-            url = pool[index]
-            if url in attempted:
-                continue
-            attempted.add(url)
-            row = inspect_listing(url, communes=cities)
-            outcomes[row["outcome"]] += 1
-            if row["outcome"] != "active":
-                warnings.append(f"{url} : {row['reason']}")
-                continue
-            if row["city"] is None:
-                warnings.append(f"{url} : commune non vérifiée, fiche omise.")
-                continue
-            selected = selected_city(row["city"], chosen)
-            if not selected and city_match(row["city"], chosen) is None:
-                warnings.append(f"{url} : commune homonyme sans code postal probant, fiche omise.")
-            if selected and row["url"] not in seen:
-                seen.add(row["url"])
-                row["city"] = chosen.get(fold(row["city"]), row["city"])
-                row["_inspectedByDiscovery"] = True
-                results.append(row)
-        else:
+    for url in dict.fromkeys(first + supplementary):
+        if url not in first_urls and (time.monotonic() >= detail_deadline or len(attempted) >= detail_limit):
+            break
+        attempted.add(url)
+        diagnostics["attemptedDetails"].append(url)
+        row = inspect_listing(url, communes=allowed)
+        outcomes[row["outcome"]] += 1
+        if row["outcome"] == "unavailable":
+            diagnostics["retiredListings"][url] = row["reason"]
             continue
-        break
+        if row["outcome"] != "active":
+            warnings.append(f"{url} : {row['reason']}")
+            continue
+        if row["city"] is None:
+            warnings.append(f"{url} : commune non vérifiée, fiche omise.")
+            continue
+        selected = selected_city(row["city"], chosen)
+        if not selected and city_match(row["city"], chosen) is None:
+            warnings.append(f"{url} : commune homonyme sans code postal probant, fiche omise.")
+        if selected and row["url"] not in seen:
+            seen.add(row["url"])
+            row["city"] = chosen.get(fold(row["city"]), row["city"])
+            row["_inspectedByDiscovery"] = True
+            results.append(row)
     if queued.difference(attempted):
         warnings.append(f"Inspection bornée : {len(queued - attempted)} lien(s) supplémentaire(s) repéré(s) sans inspection.")
-    if not results:
-        warnings.append("Aucune fiche active vérifiée dans la zone sur les sources lues ; le marché peut contenir d’autres offres.")
+    diagnostics["detailOutcomes"] = dict(outcomes)
     log(f"{len(attempted)} fiche(s) consultée(s), {len(results)} localisée(s) dans la zone ; états {dict(outcomes)}.")
     return results, list(dict.fromkeys(warnings))

@@ -71,7 +71,11 @@ class HousingChoicesTests(unittest.TestCase):
         profile.update(communes=['Rennes'], zones={'Recherche': ['Rennes']})
         profile['criteria'].update(propertyType='house', minRooms=4)
         urls = catalogues('Recherche', ['Rennes'], property_type='house')
-        self.assertEqual(len(urls), 2)
+        orpi_catalogue = 'https://www.orpi.com/location-immobiliere-rennes/louer-maison/'
+        self.assertTrue({
+            orpi_catalogue, 'https://www.century21.fr/annonces/location-maison/v-rennes/',
+            'https://www.lesiteimmo.com/louer/maison/rennes-35000',
+        }.issubset(urls))
         self.assertTrue(all('maison' in url for url in urls))
         self.assertFalse(any('maison' in url for url in catalogues('Recherche', ['Rennes'], property_type='apartment')))
         ad = 'https://www.orpi.com/annonce-location-maison-rennes-test-fictif/'
@@ -82,7 +86,7 @@ class HousingChoicesTests(unittest.TestCase):
         def fake_read(url):
             self.assertIn(url, (*urls, ad))
             html = '<h1>Maisons à louer à Rennes</h1>'
-            if url == urls[0]:
+            if url == orpi_catalogue:
                 html += f'<a href="{ad}">Maison, Rennes</a>'
             if url == ad:
                 html = page

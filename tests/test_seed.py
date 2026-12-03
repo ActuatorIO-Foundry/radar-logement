@@ -36,7 +36,7 @@ class SettingsTests(unittest.TestCase):
         converted = migrated.settings()
         (anchor,) = converted.pop('geoAreas')
         self.assertEqual((anchor['code'], anchor['radiusKm']), ('35238', 0))
-        self.assertEqual(converted, {**old, "criteria": preferences.defaults()})
+        self.assertEqual(converted, {**old, "criteria": preferences.defaults(), "excludedCommuneCodes": []})
         self.assertEqual(migrated.listings(), [listing])
         self.assertEqual(migrated.baseline_date(), "2024-01-02")
 

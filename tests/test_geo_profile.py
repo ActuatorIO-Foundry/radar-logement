@@ -7,7 +7,7 @@ from radar import discover, localities
 from radar.pipeline import run
 from radar.seed import default_settings
 from radar.sources import CUSTOM_ZONE, catalogues, city_match, fold
-from radar.store import CATALOGUE_TOWNS_PER_ZONE, Store
+from radar.store import Store
 
 
 class GeographicProfileTests(unittest.TestCase):
@@ -45,14 +45,14 @@ class GeographicProfileTests(unittest.TestCase):
         self.assertEqual(len(configured['communes']), len(localities.within('75056', 50)))
         self.assertGreater(len(configured['communes']), 250)
         first = self.store.create_run()
-        self.assertIn('Catalogues programmés', first['events'][0]['detail'])
-        self.assertEqual(len(first['settings']['zones'][CUSTOM_ZONE]), CATALOGUE_TOWNS_PER_ZONE)
+        self.assertEqual(set(first['settings']['zones'][CUSTOM_ZONE]), set(configured['communes']))
         self.store.recover()
         reopened = Store(self.store.directory, [], default_settings())
         # An older dashboard can echo the effective list without flattening the radius.
         reopened.update_settings({'communes': configured['communes'], 'budgetMax': 900})
         second = reopened.create_run()
-        self.assertFalse(set(first['settings']['zones'][CUSTOM_ZONE]) & set(second['settings']['zones'][CUSTOM_ZONE]))
+        self.assertEqual(set(second['settings']['zones'][CUSTOM_ZONE]), set(configured['communes']))
+        self.assertNotEqual(first['settings']['zones'][CUSTOM_ZONE][0], second['settings']['zones'][CUSTOM_ZONE][0])
         self.assertEqual(reopened.settings()['geoAreas'][0]['radiusKm'], 50)
         self.assertEqual(reopened.settings()['communes'], configured['communes'])
 
@@ -98,3 +98,41 @@ class GeographicProfileTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.store.update_settings({'geoAreas': [bad], 'budgetMax': 1000})
             self.assertEqual(self.store.settings(), saved)
+
+    def test_radius_exclusions_refilter_stock_and_survive_old_clients(self):
+        centers = [{'code': '83090', 'radiusKm': 10}, {'code': '83016', 'radiusKm': 15}]
+        configured = self.store.update_settings({'geoAreas': centers})
+        self.assertIn('Sanary-sur-Mer', configured['communes'])
+        self.store.save_listing(dict(id='sanary', origin='live', verification='active', city='Sanary-sur-Mer',
+                                     floor=2, longTerm=True, priceBasis='CC', listedPrice=610))
+        revised = self.store.update_settings({'excludedCommuneCodes': ['83123', '83123', '83090', '75056']})
+        self.assertEqual(revised['excludedCommuneCodes'], ['83123'])
+        self.assertNotIn('Sanary-sur-Mer', revised['communes'])
+        self.assertIn('Ollioules', revised['communes'])
+        self.assertEqual(self.store.listings()[0]['status'], 'excluded')
+        reopened = Store(self.store.directory, [], default_settings())
+        self.assertEqual(reopened.update_settings({'geoAreas': centers}), revised)
+        planned = reopened.create_run()['settings']
+        self.assertNotIn('Sanary-sur-Mer', {city for towns in planned['zones'].values() for city in towns})
+        reopened.update_settings({'geoAreas': centers + [{'code': '83123'}]})
+        self.assertEqual(reopened.settings()['excludedCommuneCodes'], [])
+        self.assertEqual(reopened.listings()[0]['status'], 'candidate')
+        for bad in ('83123', [123], ['bogus']):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                reopened.update_settings({'excludedCommuneCodes': bad, 'budgetMax': 999})
+            self.assertEqual(reopened.settings()['budgetMax'], revised['budgetMax'])
+
+    def test_sector_members_are_identified_and_bulk_add_preserves_existing_radius(self):
+        from server import commune_results
+        packs = commune_results('/api/communes/sectors', '')['sectors']
+        for pack in packs:
+            codes = [p['code'] for p in pack['communes']]
+            self.assertEqual(len(set(codes)), len(codes))
+            self.assertTrue(all(p['department'] == '83' for p in pack['communes']))
+        hyeres = next(pack for pack in packs if pack['name'] == 'Hyères et son littoral')
+        rows = [{'code': '83090', 'radiusKm': 5}, {'code': '83069', 'radiusKm': 15}]
+        saved = self.store.update_settings({'geoAreas': rows + [{'code': p['code']} for p in hyeres['communes']]})
+        self.assertEqual(len(saved['geoAreas']), 1 + len(hyeres['communes']))
+        self.assertEqual(next(p['radiusKm'] for p in saved['geoAreas'] if p['code'] == '83069'), 15)
+        with self.assertRaises(ValueError):
+            commune_results('/api/communes/sectors', 'invalid=1')

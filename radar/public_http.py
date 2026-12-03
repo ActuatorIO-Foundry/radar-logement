@@ -27,9 +27,11 @@ _CONTEXT = ssl.create_default_context()
 
 
 class AccessError(Exception):
-    def __init__(self, message, outcome="unverified"):
+    def __init__(self, message, outcome="unverified", *, status=None, url=None):
         super().__init__(message)
         self.outcome = outcome
+        self.status = status
+        self.url = url
 
 
 def safe_url(url):
@@ -306,7 +308,7 @@ def read_page(url):
         if reply.status in (401, 403, 429, 451):
             raise AccessError(f"HTTP {reply.status} ; accès refusé ou limité.", "blocked")
         if reply.status in (404, 410):
-            raise AccessError(f"HTTP {reply.status}.", "unavailable")
+            raise AccessError(f"HTTP {reply.status}.", "unavailable", status=reply.status, url=url)
         if reply.status != 200:
             raise AccessError(f"HTTP {reply.status}.")
         if not re.search(r"text/html|application/xhtml", reply.headers.get("Content-Type", ""), re.I):

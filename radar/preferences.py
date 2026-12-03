@@ -116,6 +116,21 @@ def _normalized(text):
     return re.sub(r"[\t ]+", " ", re.sub(r"[-‐‑–—'’]", " ", text))
 
 
+def advertised_bedrooms(text):
+    """Prefer the labelled total to singular room descriptions or a room number."""
+    numbers = {"une": 1, "deux": 2, "trois": 3, "quatre": 4}
+    count = r"(\d{1,2}|une|deux|trois|quatre)"
+    for pattern in (r"\bnombre de chambre(?:s| s)? " + count + r"\b",
+                    r"\b" + count + r" (?:vraies |grandes |belles )?chambres\b",
+                    r"\bchambres " + count + r"\b(?! m(?:2)?\b)",
+                    r"\b" + count + r" (?:vraie |grande |belle )?chambre\b"):
+        match = re.search(pattern, text)
+        if match:
+            token = match[1]
+            return int(token) if token.isdigit() else numbers[token]
+    return None
+
+
 def layout_fields(row):
     """Read the advertised dwelling, not a building, neighbouring lot or search filter."""
     headline = str(row.get("title") or "").split("|", 1)[0]
@@ -300,8 +315,16 @@ def evaluate(fresh_listing, settings):
                                     (area, criteria["minArea"], "m² habitables")):
         if threshold:
             observed = _number(value) and value >= 0
-            require(value >= threshold if observed else None, f"Au moins {threshold} {label}",
-                    f"{value:g} annoncé(s)" if observed else "à confirmer")
+            rooms = row.get("rooms")
+            room_count_known = label == "chambre(s)" and type(rooms) is int and rooms > 0
+            if room_count_known and not observed and rooms < threshold:
+                require(False, f"Au moins {threshold} {label}", f"seulement {rooms} pièce(s) principale(s) annoncée(s)")
+            elif room_count_known and observed and 2 <= threshold <= value and rooms <= threshold:
+                require(None, f"Au moins {threshold} {label}",
+                        f"{value:g} chambre(s) pour {rooms} pièce(s) principale(s) annoncée(s) : agencement à confirmer")
+            else:
+                require(value >= threshold if observed else None, f"Au moins {threshold} {label}",
+                        f"{value:g} annoncé(s)" if observed else "à confirmer")
     ground = criteria["groundFloor"]
     above = floor > 0 if _number(floor) else None
     if ground == "exclude":
@@ -326,7 +349,10 @@ def evaluate(fresh_listing, settings):
             satisfied = order[actual] >= order[parking]
         require(satisfied, "Stationnement requis : " + PARKING[parking],
                 PARKING.get(actual, "absent" if actual == "none" else "à confirmer"))
-    dimensions = [(criteria[key], field, label) for key, field, label in GARAGE_DIMENSIONS if criteria[key] is not None]
+    # A place is sufficient for this profile. Its width cannot be inferred from garage dimensions.
+    apply_dimensions = parking != "space" or row.get("garage") in ("garage", "closed")
+    dimensions = [(criteria[key], field, label) for key, field, label in GARAGE_DIMENSIONS
+                  if apply_dimensions and criteria[key] is not None]
     for index, (minimum, field, label) in enumerate(dimensions):
         observed = row.get(field)
         if row.get("garage") in ("none", "space"):

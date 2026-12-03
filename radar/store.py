@@ -1,17 +1,20 @@
 """Durable state for the service and its read-only monitoring endpoints."""
 from __future__ import annotations
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from . import __version__, preferences
 from . import localities
 from .sources import CUSTOM_ZONE, REGIONAL_GROUPS, city_name, fold, regional_group, town_code, town_label
 
-CATALOGUE_TOWNS_PER_ZONE = 16
+
+PROFILE_SCORING_VERSION = 2
+
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -64,6 +67,9 @@ def _set_areas(settings, areas):
     for name in resolved_names:
         anchors.pop(('name', name), None)
     towns = {}
+    excluded = set(settings.get('excludedCommuneCodes', []))
+    excluded.difference_update(item.get('code') for item in anchors.values())
+    omitted = set()
     # Put explicit centres first, then add all distinct neighbours to the effective scope.
     for item in anchors.values():
         label = town_label(item) if 'code' in item else item['name']
@@ -71,6 +77,9 @@ def _set_areas(settings, areas):
     for item in anchors.values():
         if item['radiusKm']:
             for place in localities.within(item['code'], item['radiusKm']):
+                if place['code'] in excluded:
+                    omitted.add(place['code'])
+                    continue
                 label = town_label(place)
                 towns.setdefault(fold(label), label)
     previous_groups = {fold(city): group for group, cities in settings['zones'].items() for city in cities}
@@ -80,7 +89,8 @@ def _set_areas(settings, areas):
         if group is None or group == CUSTOM_ZONE or group in REGIONAL_GROUPS:
             group = regional_group(city) or group or CUSTOM_ZONE
         zones.setdefault(group, []).append(city)
-    settings.update(geoAreas=list(anchors.values()), communes=list(towns.values()), zones=zones)
+    settings.update(geoAreas=list(anchors.values()), communes=list(towns.values()), zones=zones,
+                    excludedCommuneCodes=sorted(omitted))
 
 
 def _refresh_profile(row, settings):
@@ -143,14 +153,20 @@ class Store:
             if stored and 'criteria' not in existing:
                 existing['criteria'] = preferences.defaults()
             settings = {**deepcopy(defaults), **existing}
+            settings.setdefault('excludedCommuneCodes', [])
             settings['criteria'] = preferences.validate(settings.get('criteria', preferences.defaults()))
             if 'geoAreas' not in existing:
                 _set_areas(settings, _legacy_areas(settings.get('communes', [])))
             elif migrate_periods:
                 _set_areas(settings, existing['geoAreas'])
             db.execute("INSERT INTO meta VALUES ('settings',?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (encode(settings),))
-            if migrate_periods:
+            scored_with = db.execute("SELECT payload FROM meta WHERE key='profileScoringVersion'").fetchone()
+            scoring_changed = scored_with is None or json.loads(scored_with[0]) != PROFILE_SCORING_VERSION
+            if migrate_periods or (stored is not None and scoring_changed):
                 self._refresh_listings(db, settings)
+            if scoring_changed:
+                db.execute("INSERT INTO meta VALUES ('profileScoringVersion',?) "
+                           "ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (encode(PROFILE_SCORING_VERSION),))
 
     @contextmanager
     def connection(self):
@@ -174,7 +190,7 @@ class Store:
                 db.execute('UPDATE listings SET payload=? WHERE id=?', (encode(updated), listing_id))
 
     def update_settings(self, data):
-        if not isinstance(data, dict) or set(data) - {'budgetTarget', 'budgetMax', 'communes', 'geoAreas', 'criteria'}:
+        if not isinstance(data, dict) or set(data) - {'budgetTarget', 'budgetMax', 'communes', 'geoAreas', 'criteria', 'excludedCommuneCodes'}:
             raise ValueError('Paramètre de recherche inconnu.')
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -187,12 +203,19 @@ class Store:
                 if 'longTerm' in changes and 'leasePeriod' not in changes:
                     merged.pop('leasePeriod', None)
                 settings['criteria'] = preferences.validate(merged)
+            if 'excludedCommuneCodes' in data:
+                codes = data['excludedCommuneCodes']
+                if not isinstance(codes, list) or not all(isinstance(code, str) and localities.get(code) for code in codes):
+                    raise ValueError('Les exclusions doivent contenir des codes INSEE de communes connues.')
+                settings['excludedCommuneCodes'] = [code.upper() for code in codes]
             if 'geoAreas' in data:
                 _set_areas(settings, data['geoAreas'])
             elif 'communes' in data and data['communes'] != settings.get('communes'):
                 if not data['communes']:
                     raise ValueError('Choisis au moins une commune.')
                 _set_areas(settings, _legacy_areas(data['communes']))
+            elif 'excludedCommuneCodes' in data:
+                _set_areas(settings, settings['geoAreas'])
             for name in ('budgetTarget', 'budgetMax'):
                 if name in data:
                     settings[name] = data[name]
@@ -253,6 +276,7 @@ class Store:
     def _public_run(self, payload):
         item = json.loads(payload)
         item.pop('checkedUrls', None)
+        item.pop('retiredUrls', None)
         return item
 
     def runs(self, limit=50):
@@ -270,8 +294,30 @@ class Store:
             rows = list(db.execute("SELECT payload FROM runs WHERE status IN ('completed','partial','failed') ORDER BY rowid DESC LIMIT 50"))
         return [url for payload, in reversed(rows) for url in json.loads(payload).get('checkedUrls', [])]
 
+    def deferred_urls(self):
+        """A withdrawal is specific to its URL. Recheck after a week in case it is republished."""
+        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        retired = set()
+        with self.connection() as db:
+            for payload, in db.execute("SELECT payload FROM runs WHERE status IN ('completed','partial','failed') ORDER BY rowid DESC"):
+                item = json.loads(payload)
+                try:
+                    finished = datetime.fromisoformat(item['finishedAt'])
+                    if finished < cutoff:
+                        break
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if 'retiredUrls' in item:
+                    retired.update(item['retiredUrls'])
+                else:
+                    # In 1.3 the only stored evidence for a withdrawn catalogue was this exact diagnostic.
+                    for message in item.get('stats', {}).get('warnings', []):
+                        gone = re.fullmatch(r'(?:[^·]* · )?(https://[^\s]+) : HTTP 410\.', str(message))
+                        if gone:
+                            retired.add(gone[1])
+        return retired
+
     def create_run(self):
-        from math import gcd
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             active = db.execute("SELECT payload FROM runs WHERE status IN ('queued','running')").fetchone()
@@ -283,24 +329,13 @@ class Store:
             rotation = db.execute("SELECT payload FROM meta WHERE key='catalogueOffsets'").fetchone()
             offsets = json.loads(rotation[0]) if rotation else {}
             next_offsets = {}
-            count = 0
             for group, cities in settings['zones'].items():
                 if len(cities) > 1:
                     first = offsets.get(group, 0) % len(cities)
-                    settings['zones'][group] = (cities[first:] + cities[:first])[:CATALOGUE_TOWNS_PER_ZONE]
-                    step = CATALOGUE_TOWNS_PER_ZONE if len(cities) > CATALOGUE_TOWNS_PER_ZONE else 1
-                    # Every town must take the first slot, including groups whose
-                    # size is a multiple of the catalogue batch size.
-                    while gcd(step, len(cities)) != 1:
-                        step += 1
-                    next_offsets[group] = (first + step) % len(cities)
-                count += len(settings['zones'][group])
+                    settings['zones'][group] = cities[first:] + cities[:first]
+                    next_offsets[group] = (first + 1) % len(cities)
             db.execute("INSERT OR REPLACE INTO meta VALUES ('catalogueOffsets',?)", (encode(next_offsets),))
             events = []
-            if count < len(settings['communes']):
-                detail = (f"Catalogues programmés pour {count} des {len(settings['communes'])} communes. "
-                          "Les communes suivantes seront programmées aux recherches ultérieures.")
-                events.append(dict(name='Périmètre', status='warning', detail=detail, at=now()))
             item = dict(id=uuid.uuid4().hex, status='queued', startedAt=now(), finishedAt=None, settings=settings, stages=list(events), events=events, stats={}, error=None)
             db.execute('INSERT INTO runs VALUES (?,?,?)', (item['id'], item['status'], encode(item)))
             return item

@@ -189,6 +189,7 @@ const ui = {
   message: '',
   settingsDraft: null,
   openHistory: new Set(),
+  coverageQueries: new Map(),
   localRun: null,
   pollTimer: null,
   pollErrors: 0,
@@ -399,6 +400,7 @@ async function clearSearch() {
     clearTimeout(ui.pollTimer);
     ui.localRun = null;
     ui.openHistory.clear();
+    ui.coverageQueries.clear();
     ui.lastOpened = null;
     filters.live = defaultFilters();
     ui.data = null;
@@ -521,7 +523,10 @@ function runTile() {
     safe(title) +
     '</h3><p>' +
     safe(description) +
-    '</p></div><a class="ghost" href="#journal">Journal ' +
+    '</p>' + (run ? '<p class="run-coverage">' +
+      (numeric(run.stats?.verified) ? safe(run.stats.verified) +
+        (run.stats.verified === 1 ? ' fiche publiée vérifiée' : ' fiches publiées vérifiées') + ' dans cette recherche. ' : '') +
+      safe(coverageSummary(run)) + '</p>' : '') + '</div><a class="ghost" href="#journal">Journal ' +
     icon('arrow') +
     '</a></section>'
   );
@@ -918,7 +923,7 @@ function dashboard() {
       'Dans la cible CC',
       open.filter((r) => knownBudgetTotal(r) && Number(r.price) <= s.budgetTarget).length,
     ) +
-    metric('Exigences remplies', open.filter(row => row.match?.status === 'candidate' && row.status === 'candidate').length) +
+    metric('Écartées du profil', data.listings.filter(row => inView(row, 'live') && row.status === 'excluded').length) +
     '</div>' +
     runTile() +
     listingsPanel('live') +
@@ -977,6 +982,57 @@ function descriptive(value) {
     return plain(value.message) || plain(value.detail) || plain(value.error) || '';
   return '';
 }
+function coverageRows(run) {
+  const rows = activeStatus(run.status) ? run.coverage ?? run.stats?.coverage : run.stats?.coverage ?? run.coverage;
+  return Array.isArray(rows) ? rows : null;
+}
+function coverageSummary(run) {
+  const rows = coverageRows(run);
+  const selected = list(run.settings?.communes);
+  if (!rows) {
+    if (activeStatus(run.status)) return 'En attente du relevé par commune.';
+    const planned = new Set(Object.values(run.settings?.zones || {}).flat()).size;
+    return (planned && selected.length ? planned + '/' + selected.length + ' communes programmées. ' : '') +
+      'Couverture individuelle non consignée.';
+  }
+  const count = selected.length || rows.length;
+  const attempted = rows.filter(row => row.cataloguesAttempted > 0).length;
+  const read = rows.filter(row => row.cataloguesRead > 0).length;
+  const verified = rows.filter(row => row.verified > 0).length;
+  return 'Catalogue tenté dans ' + attempted + '/' + count + ' communes et lu dans ' + read +
+    '/' + count + '. Au moins une fiche vérifiée dans ' + verified + '/' + count + ' communes.';
+}
+const coverageLabels = {
+  verified: 'Fiche vérifiée', read: 'Catalogue lu', pending: 'Lecture en cours',
+  failed: 'Échec de lecture', unattempted: 'Sans tentative',
+};
+function coverageTable(run) {
+  const rows = coverageRows(run);
+  if (!rows) return '';
+  const lookup = new Map(rows.map(row => [row.city, row]));
+  const selected = list(run.settings?.communes);
+  const cities = selected.length ? selected : [...lookup.keys()];
+  const query = ui.coverageQueries.get(String(run.id)) || '';
+  const needle = normalize(query);
+  const number = value => Number.isInteger(value) && value >= 0 ? value : '—';
+  const lines = [...cities].sort((a,b) => a.localeCompare(b, 'fr')).map(city => {
+    const row = lookup.get(city) || {};
+    return '<tr data-city="' + safe(city) + '"' + (normalize(city).includes(needle) ? '' : ' hidden') + '>' +
+      '<th scope="row">' + safe(city) + '</th><td>' + safe(coverageLabels[row.status] || 'Suivi non renseigné') +
+      (row.detail ? '<small>' + safe(row.detail) + '</small>' : '') + '</td>' +
+      [row.cataloguesPlanned, row.cataloguesAttempted, row.cataloguesRead, row.verified]
+        .map(n => '<td>' + number(n) + '</td>').join('') + '</tr>';
+  }).join('');
+  const visible = cities.filter(city => normalize(city).includes(needle)).length;
+  return '<label class="coverage-find">Chercher une commune<input type="search" id="coverage-' + safe(run.id) +
+    '" data-coverage-query="' + safe(run.id) + '" value="' + safe(query) + '"></label>' +
+    '<p class="hint">Les catalogues sont comptés pour la commune qu’ils ciblent. Une fiche est comptée dans la commune du logement, y compris si elle vient d’une agence couvrant plusieurs villes.</p>' +
+    '<p class="hint coverage-counter" role="status">' + visible + ' / ' + cities.length + ' communes affichées</p>' +
+    '<div class="coverage-scroll" role="region" aria-label="Résultats par commune" tabindex="0"><table>' +
+    '<thead><tr><th scope="col">Commune</th><th scope="col">Résultat</th><th scope="col">Catalogues prévus</th>' +
+    '<th scope="col">Tentés</th><th scope="col">Lus</th><th scope="col">Fiches vérifiées</th></tr></thead><tbody>' +
+    lines + '</tbody></table></div>';
+}
 function journal() {
   const runs = latestRuns();
   const body = runs.length
@@ -1017,6 +1073,8 @@ function journal() {
             (run.finishedAt
               ? '<p class="hint">Clôture le ' + safe(formatDate(run.finishedAt, true)) + '.</p>'
               : '') +
+            '<section class="commune-coverage"><h3>Vérification par commune</h3><p>' + safe(coverageSummary(run)) +
+            '</p><div data-coverage-body>' + (ui.openHistory.has(String(run.id)) ? coverageTable(run) : '') + '</div></section>' +
             (stages.length
               ? '<ol class="stage-list">' +
                 stages
@@ -1180,7 +1238,7 @@ function settings() {
     numberField('elevatorFromFloor', 'Ascenseur exigé à partir de l’étage', c.elevatorFromFloor, 1, 'data-criterion="elevatorFromFloor" placeholder="Indifférent"') +
     '</div></div>' +
     '<div class="form-section"><h2>Dimensions minimales du garage</h2>' +
-    '<p class="desc">Renseignez les mesures utiles à votre véhicule. Chaque champ est facultatif.</p>' +
+    '<p class="desc">Renseignez les mesures utiles à votre véhicule. Chaque champ est facultatif. Avec une place de stationnement acceptée, ces mesures s’appliquent aux garages et box annoncés.</p>' +
     '<div class="form-grid profile-grid">' + garageDimensions.map(({ minimum, label }) =>
       numberField(minimum, label + ' (m)', c[minimum], 0.1, 'data-criterion="' + minimum + '" max="30" placeholder="Au choix"', 0.01)
     ).join('') + '</div></div>' +
@@ -1238,6 +1296,7 @@ async function saveSettings() {
       ...(!Array.isArray(ui.data.settings.geoAreas) && d.geography.areas.every(area => !area.code)
         ? {communes: d.geography.areas.map(area => area.name)}
         : {geoAreas: window.RadarCommunes.payload(d.geography)}),
+      ...(d.geography.exclusions ? {excludedCommuneCodes: [...d.geography.exclusions]} : {}),
       criteria,
     });
     ui.settingsDraft = null;
@@ -1533,6 +1592,7 @@ function exportCsv() {
 function render() {
   const focused = document.activeElement,
     focusedId = focused?.id,
+    wasInMain = focused?.closest('main'),
     selection = (focused?.type === 'search' || focused?.tagName === 'TEXTAREA') ? [focused.selectionStart, focused.selectionEnd] : null;
   renderNav();
   renderNotice();
@@ -1548,7 +1608,7 @@ function render() {
   view.innerHTML = { veille: dashboard, dossier: baseline, journal, reglages: settings }[route]();
   if (route === 'reglages') window.RadarCommunes.mount($('#geo-picker'), draftSettings().geography, api, markDirty, safe);
   paintResults();
-  if (focusedId && focused?.closest('main') && !focused.isConnected) {
+  if (focusedId && wasInMain && !focused.isConnected) {
     const next = document.getElementById(focusedId);
     if (next) {
       next.focus({ preventScroll: true });
@@ -1571,6 +1631,17 @@ function markDirty() {
 }
 document.addEventListener('input', (event) => {
   const t = event.target;
+  if (t.matches('[data-coverage-query]')) {
+    ui.coverageQueries.set(t.dataset.coverageQuery, t.value);
+    const needle = normalize(t.value), body = t.closest('[data-coverage-body]');
+    const rows = body.querySelectorAll('tr[data-city]');
+    let visible = 0;
+    for (const row of rows) {
+      row.hidden = !normalize(row.dataset.city).includes(needle);
+      if (!row.hidden) visible++;
+    }
+    body.querySelector('.coverage-counter').textContent = visible + ' / ' + rows.length + ' communes affichées';
+  }
   if (t.matches('[data-filter="text"]')) setFilter(t);
   if (t.matches('input[type="number"][data-criterion]')) {
     draftSettings().criteria[t.dataset.criterion] = t.value === '' ? null : Number(t.value);
@@ -1609,8 +1680,14 @@ document.addEventListener(
   (event) => {
     const t = event.target;
     if (t.matches?.('details[data-run]') && t.isConnected) {
-      if (t.open) ui.openHistory.add(t.dataset.run);
-      else ui.openHistory.delete(t.dataset.run);
+      if (t.open) {
+        ui.openHistory.add(t.dataset.run);
+        const body = t.querySelector('[data-coverage-body]');
+        if (body && !body.childElementCount) {
+          const run = latestRuns().find(item => String(item.id) === t.dataset.run);
+          if (run) body.innerHTML = coverageTable(run);
+        }
+      } else ui.openHistory.delete(t.dataset.run);
     }
   },
   true,

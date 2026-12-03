@@ -22,7 +22,7 @@ _RANGE = rf"(?:(?:du|de|d[ '])\s*)?{_BOUND}\s*(?: a | au | jusqu[ '](?:a|au) |[-
 _LIMIT = rf"(?:disponible|libre|(?:location|bail) (?:possible |consenti )?|a louer|loue[e]?)\s*(?:uniquement |seulement )?jusqu[ '](?:a|au)\s+(?:la )?{_BOUND}"
 # Only lease/occupancy terms are evidence. Monthly rent, move-in or publication dates alone are not.
 _MATCH = {
-    "seasonal": re.compile(r"\b(?:locations? (?:uniquement |exclusivement )?(?:saisonnieres?|de vacances|touristiques?)|"
+    "seasonal": re.compile(r"\b(?:locations? (?:uniquement |exclusivement )?(?:saisonnieres?|(?:de )?vacances|touristiques?)|"
                            r"(?:bail|logement|studio) saisonnier|(?:uniquement|exclusivement) saisonni(?:er|ere)|"
                            r"(?:location|disponible|loue[e]?) (?:uniquement )?(?:hors saison|en saison estivale)|"
                            r"meuble de tourisme|(?:prix|tarif|loyer|location|loue[e]?) (?:par |a la )(?:semaine|nuitee)|"
@@ -40,7 +40,7 @@ _MATCH = {
                          r"(?:location|louer|loue[e]?|disponible|bail|logement|appartement|maison|studio) "
                          r"(?:(?:uniquement|exclusivement|vide|meuble[e]?) )?(?:a l annee|toute l annee|longue duree|annuel(?:le)?)|"
                          r"(?:location (?:de |en )?|bail (?:de |pour )?)longue duree|"
-                         r"(?:bail|location) (?:d[ ']|de |pour )?(?:(?:3|6|trois|six) ans|(?:36|72) mois)|"
+                         r"(?:bail|location) (?:(?:nue?|vide|meublee?) )?(?:d[ ']|de |pour )?(?:(?:3|6|trois|six) ans|(?:36|72) mois)|"
                          r"bail (?:meuble )?(?:d[ ']|de )?(?:un an|1 an|12 mois) (?:tacitement renouvelable|renouvelable|reconductible|avec tacite reconduction)|"
                          r"bail (?:de location )?d habitation|(?:bail|location) (?:de |pour |en )?residence principale|"
                          r"residence principale(?: uniquement)?"

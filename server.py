@@ -59,6 +59,10 @@ def mac_launcher_zip(directory, port):
 def commune_results(path, query):
     from radar import localities
     fields = parse_qs(query, keep_blank_values=True, max_num_fields=4)
+    if path == '/api/communes/sectors':
+        if fields:
+            raise ValueError('La liste des secteurs ne demande aucun paramètre.')
+        return {'sectors': localities.sectors()}
     if path == '/api/communes':
         if set(fields) - {'q'} or len(fields.get('q', [''])) != 1:
             raise ValueError('Indiquez un seul nom, code postal ou code INSEE.')
@@ -170,13 +174,20 @@ class Radar:
             rid = item['id']
             try:
                 self.store.update_run(rid, lambda r: r.update(status='running'))
-                settings = dict(item['settings'], _recentChecks=self.store.recent_checks())
+                settings = dict(item['settings'], _recentChecks=self.store.recent_checks(), _deferredUrls=self.store.deferred_urls())
+                settings['_saveCoverage'] = lambda rows: self.store.update_run(rid, lambda r: r.update(coverage=rows))
                 stats = self.pipeline(settings, self.store.listings(), self.discover, self.inspect, lambda name, status, detail: self.store.event(rid, name, status, detail), self.store.save_listing)
                 status = stats.get('status') or ('partial' if stats.get('failures') else 'completed')
                 if status not in ('completed', 'partial', 'failed'):
                     raise ValueError('Statut de sortie de recherche incorrect.')
                 checked = stats.pop('checkedUrls', [])
-                self.store.update_run(rid, lambda r: r.update(status=status, stats=stats, checkedUrls=checked, finishedAt=now(), error=stats.get('error')))
+                retired = stats.pop('retiredUrls', [])
+                def finish(record):
+                    record.update(status=status, stats=stats, checkedUrls=checked, retiredUrls=retired,
+                                  finishedAt=now(), error=stats.get('error'))
+                    if 'coverage' in stats:
+                        record.pop('coverage', None)
+                self.store.update_run(rid, finish)
             except Exception:
                 LOG.exception('Échec de la recherche %s', rid)
                 self.store.update_run(rid, lambda r: r.update(status='failed', finishedAt=now(), error='La recherche a échoué. Les étapes terminées sont disponibles dans le journal.'))
@@ -268,7 +279,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, LOGIN, 'text/html; charset=utf-8')
             return self.reply(401, {'error': 'Jeton requis. Ouvre la page d’accueil pour te connecter.'})
         if read:
-            if path in ('/api/communes', '/api/communes/radius'):
+            if path in ('/api/communes', '/api/communes/radius', '/api/communes/sectors'):
                 return self.reply(200, commune_results(path, urlsplit(self.path).query))
             if path == MAC_LAUNCHER_URL and recovery_options(app):
                 return self.reply(200, mac_launcher_zip(app.store.directory, self.server.server_port),

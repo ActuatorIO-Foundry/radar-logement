@@ -15,6 +15,19 @@ MAX_RADIUS_KM = 50
 _DATA_FILE = Path(__file__).with_name("data") / "communes.json.gz"
 _EARTH_RADIUS_KM = 6371.0088
 
+# Selection shortcuts for the Var. Each group can be edited before applying it.
+_SECTORS = {
+    "Littoral ouest": ("83112", "83009", "83123", "83090", "83129"),
+    "Villages du Beausset": ("83016", "83035", "83027", "83053", "83127"),
+    "Autour de Toulon": ("83137", "83103", "83090", "83126", "83153", "83144", "83062"),
+    "Hyères et son littoral": ("83069", "83047", "83034", "83098", "83071"),
+    "Vallée du Gapeau et environs": ("83054", "83130", "83131", "83132", "83017", "83049", "83091"),
+}
+
+
+def sectors():
+    return [{'name': name, 'communes': [get(code) for code in codes]} for name, codes in _SECTORS.items()]
+
 
 def _normalize(value):
     text = unicodedata.normalize("NFKD", value.casefold().replace("œ", "oe").replace("æ", "ae"))

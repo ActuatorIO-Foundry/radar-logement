@@ -117,11 +117,15 @@ class Publisher:
     domain: str
     detail: str
     manual_only: bool = False
+    rental_title_required: bool = False
 
 
 # An exact domain (and its www alias) is used. New publishers require explicit review.
 _DWELLING = r"(?:appartement|studio|duplex|loft|maison|villa)"
 _LOCAL_RENTAL = rf"/location/\d+-[\w-]+/{_DWELLING}/\d+-[\w-]+/?$"
+_DEPARTMENTAL_RENTAL = rf"/location/\d+-[\w-]+/\d+-[\w-]+/\d+-{_DWELLING}/[\w-]+/\d+-[\w-]+/?$"
+_TYPED_HTM = rf"/location/{_DWELLING}-[\w-]+/[\w-]+\.htm$"
+_NUMBERED_PROPERTY = r"/\d+-[\w-]+\.html$"
 PUBLISHERS = (
     Publisher("Beausset Immo", "beausset-immo.com", r"/biens/[^/]+/?$"),
     Publisher("Miralles Immobilier", "miralles-immo.fr", r"/location/[^/]+/[\w-]+\.htm$"),
@@ -131,8 +135,15 @@ PUBLISHERS = (
     Publisher("JCG Immo", "jcgimmo.com", r"/location/.+/\d+-[^/]+/?$"),
     Publisher("Victoria Immobilier", "victoria-immobilier.com", _LOCAL_RENTAL),
     Publisher("SUD PROD IMMO", "sudprodimmo.com", _LOCAL_RENTAL),
-    Publisher("Agence des Îles d’Hyères", "agencedesilesdhyeres.fr",
-              rf"/location/\d+-[\w-]+/\d+-[\w-]+/\d+-{_DWELLING}/[\w-]+/\d+-[\w-]+/?$"),
+    Publisher("Agence des Îles d’Hyères", "agencedesilesdhyeres.fr", _DEPARTMENTAL_RENTAL),
+    Publisher("Les Agences Boyer", "lesagencesboyer.fr", _DEPARTMENTAL_RENTAL),
+    Publisher("Agence du Vieux Port", "agenceduvieuxportstcyr.com", _NUMBERED_PROPERTY, rental_title_required=True),
+    Publisher("Logis Service Hyères", "logiservice.immo", _NUMBERED_PROPERTY, rental_title_required=True),
+    Publisher("Acor Immo", "acorimmo.fr", _TYPED_HTM),
+    Publisher("Immobilière du Cap Brun", "immobiliereducapbrun.fr", _TYPED_HTM),
+    Publisher("Immo Center", "immo-center.fr", _LOCAL_RENTAL),
+    Publisher("FNAIM Var", "fnaim-var.com", rf"/id-location-{_DWELLING}-\d+-[\w-]+-\d+/?$"),
+    Publisher("l’Adresse", "ladresse.com", rf"/annonce/location/{_DWELLING}/[\w-]+/\d+/?$"),
     Publisher("Dufour Immobilier", "dufour.immo", r"/immobilier/[^/]*location-fr_l[a-z]\d+\.htm$"),
     Publisher("Orpi", "orpi.com", r"/annonce-location-(?:appartement|maison|villa|duplex|loft)[^/]+/?$"),
     Publisher("Laforêt", "laforet.com", r"/agence-immobiliere/[^/]+/louer/[^/]+/[^/]+-\d+/?$"),
@@ -148,10 +159,10 @@ PUBLISHERS = (
     Publisher("Ouest-France Immo", "ouestfrance-immo.com", r"/immobilier/location/.+/[^/]+-\d+\.htm$"),
     Publisher("LocService", "locservice.fr", r"/[\w-]+/location-[\w-]+/\d+/?$"),
     Publisher("Agence Saint-Jean", "agence-saint-jean-immobilier.com", r"/biens-immobiliers/location-[^/]+/\d+/?$"),
-    Publisher("AID", "agence-aid.fr", r"/location/[^/]+/[\w-]+\.htm$"),
+    Publisher("AID", "agence-aid.fr", _TYPED_HTM),
     Publisher("Capifrance", "capifrance.fr", r"/fr/immobilier/location/.+/\d+/?$"),
-    Publisher("Cabinet Cabanis", "agencecabanis.com", r"/location/[\w-]+\.htm$"),
-    Publisher("Fidès", "fides-immobilier.com", r"/annonce/location-[^/]+/?$"),
+    Publisher("Cabinet Cabanis", "agencecabanis.com", rf"(?:{_TYPED_HTM}|/location/[\w-]+\.htm$)"),
+    Publisher("Fidès", "fides-immobilier.com", rf"/annonce/location-{_DWELLING}-[\w-]+/?$"),
     Publisher("LeSiteImmo", "lesiteimmo.com", r"/louer/[^/]+/[^/]+/\d+/?$"),
     Publisher("Foncia", "fr.foncia.com", r"/location/[^/]+/[^/]+/\d+\.htm$"),
     Publisher("Nestenn", "nestenn.com", r"/location/.+-ref-\d+/?$"),
@@ -213,44 +224,118 @@ EAST_AGENCIES = {
         "Solliès-Toucas", "Belgentier", "La Farlède"),
 }
 
+# Public rental inventories with links to individual homes. The town lists
+# describe the agency's catchment. Each returned home still needs its own locality.
+VAR_RENTALS = {
+    "https://www.lesagencesboyer.fr/location/1": ("Bandol", "Toulon"),
+    "https://www.agenceduvieuxportstcyr.com/a-louer/1": ("Saint-Cyr-sur-Mer", "Signes", "Le Beausset"),
+    "https://www.agence-aid.fr/fr/location-immobilier-cuges.htm": ("Cuges-les-Pins", "Signes"),
+    "https://www.acorimmo.fr/fr/location-appartement-la-seyne-sur-mer.htm": (
+        "La Seyne-sur-Mer", "Saint-Mandrier-sur-Mer", "Six-Fours-les-Plages", "Sanary-sur-Mer"),
+    "https://www.acorimmo.fr/fr/location-maison-villa-la-seyne-sur-mer.htm": (
+        "La Seyne-sur-Mer", "Saint-Mandrier-sur-Mer", "Six-Fours-les-Plages", "Sanary-sur-Mer"),
+    "https://www.immobiliereducapbrun.fr/fr/louer-biens-immobiliers.htm": ("Toulon",),
+    "https://www.fides-immobilier.com/location-la-seyne-sur-mer/": (
+        "La Seyne-sur-Mer", "Toulon", "La Garde", "Solliès-Pont"),
+    "https://www.logiservice.immo/a-louer/1": ("Hyères", "La Londe-les-Maures", "Solliès-Pont", "Toulon"),
+    "https://www.immo-center.fr/locations/1": ("Solliès-Pont", "Hyères", "Toulon"),
+}
+
+# FNAIM uses its own locality IDs. Store observed catalogue paths rather than
+# substituting an INSEE code or sending a broad department-wide request.
+FNAIM_PLACES = {
+    "Toulon": "35000-toulon",
+    "Ollioules": "24369-ollioules",
+    "Bandol": "2206-bandol",
+    "La Seyne-sur-Mer": "16358-la-seyne-sur-mer",
+    "Six-Fours-les-Plages": "29429-six-fours-les-plages",
+    "Sanary-sur-Mer": "28387-sanary-sur-mer",
+    "Hyères": "14473-hyeres",
+    "La Crau": "15716-la-crau",
+    "La Farlède": "15763-la-farlede",
+    "La Valette-du-Var": "16432-la-valette-du-var",
+    "Solliès-Pont": "29481-sollies-pont",
+}
+
+
+def var_town_catalogues(city, *, property_type="any"):
+    """Town-specific Var searches only; regional agencies span several municipalities."""
+    code = town_code(city)
+    if code and not code.startswith("83"):
+        return ()
+    name = LOCALITIES.get(fold(town_name(city)))
+    results = []
+    if name in FNAIM_PLACES:
+        results.append(f"https://www.fnaim-var.com/{FNAIM_PLACES[name]}/locations/1")
+    if name in {"Hyères", "La Crau", "La Farlède", "Toulon"}:
+        kinds = {"house": ("maison",), "apartment": ("appartement",)}.get(property_type, ("appartement", "maison"))
+        place = next(p for p in localities.by_name(name) if p["department"] == "83")
+        locality = f"{fold(name).replace(' ', '-')}-{place['postcodes'][0]}"
+        results.extend(f"https://www.ladresse.com/recherche/location/{kind}/{locality}" for kind in kinds)
+    return tuple(results)
+
+
+def _var_catalogues(cities, property_type):
+    results = []
+    for label in cities:
+        code = town_code(label)
+        name = LOCALITIES.get(fold(town_name(label)))
+        if not name or (code and not (code.startswith("83") or name == "Cuges-les-Pins" and code.startswith("13"))):
+            continue
+        results.extend(url for url, towns in VAR_RENTALS.items() if name in towns)
+        results.extend(var_town_catalogues(label, property_type=property_type))
+    if property_type == "apartment":
+        results = [url for url in results if "location-maison-" not in url]
+    return list(dict.fromkeys(results))
+
+
+def town_catalogues(city, *, property_type="any"):
+    """Direct public rental catalogues, in each publisher's own place-name format."""
+    try:
+        name = town_name(city_name(city))
+    except ValueError:
+        return ()
+    district = _DISTRICT.fullmatch(name)
+    base_name = fold(district[1] if district else name)
+    slug = base_name.replace(" ", "-")
+    century = "%2B".join({"saint": "st", "sainte": "ste"}.get(word, word) for word in base_name.split())
+    types = {"apartment": ("appartement",), "house": ("maison",)}.get(property_type, ("appartement", "maison"))
+    place = localities.get(town_code(city)) if town_code(city) else None
+    if not place:
+        matches = localities.by_name(name)
+        place = matches[0] if len(matches) == 1 else None
+    postal_urls = []
+    if place and place['postcodes']:
+        postal_slug = fold(place['name']).replace(' ', '-')
+        locality = f"{postal_slug}-{place['postcodes'][0]}"
+        postal_urls = [f"https://www.lesiteimmo.com/louer/{kind}/{locality}" for kind in types]
+    urls = []
+    for kind in types:
+        urls.append(f"https://www.orpi.com/location-immobiliere-{slug}/louer-{kind}/")
+        urls.append(f"https://www.century21.fr/annonces/location-{kind}/v-{century}/")
+    return tuple(postal_urls + urls if regional_group(city) == "Est" else urls + postal_urls)
+
 
 def catalogues(zone, cities, *, property_type="any"):
     # Origin selection is driven by actual towns, including in custom or migrated groups.
     regional, by_city = [], []
     east = {fold(town_name(city)) for city in cities if regional_group(city) == "Est"}
     local = [url for url, towns in EAST_AGENCIES.items() if any(fold(town) in east for town in towns)]
-    search_types = {"apartment": ("appartement",), "house": ("maison",)}.get(property_type, ("appartement", "maison"))
     # A homonymous town in another department should not trigger the Var agencies.
     groups = dict.fromkeys(regional_group(city) for city in cities)
     for group in groups:
         if group:
             regional.extend(CATALOGUES[fold(group)])
     for city in cities:
-        try:
-            name = town_name(city_name(city))
-        except ValueError:
-            continue
-        district = _DISTRICT.fullmatch(name)
-        slug = fold(district[1] if district else name).replace(" ", "-")
-        urls = []
-        if regional_group(city) == "Est":
-            place = next((p for p in localities.by_name(name) if p['department'] == '83'), None)
-            if place and place['postcodes']:
-                locality = f"{slug}-{place['postcodes'][0]}"
-                urls.extend(f"https://www.lesiteimmo.com/louer/{kind}/{locality}" for kind in search_types)
-        if property_type != "house":
-            urls.extend((f"https://www.orpi.com/location-immobiliere-{slug}/louer-appartement/",
-                         f"https://www.century21.fr/annonces/location-appartement/v-{slug}/"))
-        if property_type != "apartment":
-            urls.append(f"https://www.orpi.com/location-immobiliere-{slug}/louer-maison/")
-        if property_type == "house":
-            urls.append(f"https://www.century21.fr/annonces/location-maison/v-{slug}/")
-        first = len(by_city) % len(urls)
-        by_city.append(urls[first:] + urls[:first])
+        urls = town_catalogues(city, property_type=property_type)
+        if urls:
+            first = len(by_city) % len(urls)
+            by_city.append(urls[first:] + urls[:first])
     # One catalogue per town and different publishers first, so slow origins don't
     # eat the whole time budget before the newly selected towns have a turn.
     national = [url for turn in zip_longest(*by_city) for url in turn if url]
-    agencies = local + regional
+    agencies = [url for turn in zip_longest(local + regional, _var_catalogues(cities, property_type))
+                for url in turn if url]
     if property_type == "house":
         streams = (national, [url for url in agencies if "appartement" not in url])
     else:
