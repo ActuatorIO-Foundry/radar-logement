@@ -1,5 +1,10 @@
 # Historique des versions
 
+## 1.3.0 · 3 décembre 2026
+
+- Dans la veille ou le journal, « Effacer la recherche » permet de repartir avec un historique vide. Les réglages, les annonces ajoutées à la main et les logements avec un suivi personnel sont conservés.
+- La veille propose des raccourcis vers Leboncoin et SeLoger pour consulter les locations et enregistrer ensuite une fiche à la main.
+
 ## 1.2.0 · 3 décembre 2026
 
 - Choix de la durée du bail et d’une date limite d’emménagement facultative. Les annonces, la comparaison et l’export indiquent la durée documentée. Les profils existants et les fiches enregistrées sont reclassés à la mise à jour.

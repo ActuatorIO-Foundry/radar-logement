@@ -21,6 +21,8 @@ Sous macOS, **Radar.command** ouvre aussi l’application par double-clic. Sous 
 3. **Vérifiez les écarts.** Chaque fiche indique les exigences satisfaites, les incompatibilités et les informations à demander. Le radar distingue un loyer hors charges d’un total charges comprises. Une donnée absente reste à confirmer.
 4. **Comparez et organisez les visites.** Placez deux ou trois biens côte à côte. Enregistrez une date, une note et l’étape de chaque dossier. Le suivi reste sur votre machine. L’export CSV porte sur les résultats filtrés et omet vos notes personnelles.
 
+Pour repartir de zéro avec le même profil, utilisez **Effacer la recherche** dans la veille ou le journal. Après confirmation, Radar efface l’historique, les résultats automatiques sans suivi et la mémoire des pages déjà consultées. Vos ajouts manuels, vos archives et les logements avec une note, une visite ou une étape de suivi sont conservés. Une recherche en cours doit se terminer avant l’effacement.
+
 | Votre choix | Paramètres disponibles |
 |---|---|
 | Budget et surface | Budget cible mensuel, plafond exploratoire, surface minimale, nombre minimal de chambres |
@@ -48,6 +50,8 @@ Pour le parc social ou intermédiaire, consultez aussi [les locations de Var Hab
 
 Le journal distingue une page publiée, un retrait signalé et une vérification impossible. La disponibilité se confirme auprès du bailleur. Un blocage du site ou une panne DNS peut produire zéro fiche vérifiée. Le radar conserve les diagnostics et les informations déjà enregistrées. Les recherches sont lancées à la demande. Les candidatures et prises de contact restent à votre initiative.
 
+**Leboncoin et SeLoger se consultent manuellement depuis la veille.** Ouvrez le portail, puis utilisez **Ajouter une annonce** pour enregistrer son lien et les informations repérées. Les fiches ainsi ajoutées portent la mention « Saisie personnelle ». [Règles d’accès de Leboncoin](https://www.leboncoin.fr/robots.txt) · [Conditions de SeLoger, article 9](https://www.seloger.com/Conditions_Generales_d_Utilisation.html)
+
 ## Stockage et intégration
 
 Si une collecte signale plusieurs échecs DNS, consultez le dernier diagnostic dans la veille ou le journal. Le lecteur HTTPS utilise le proxy HTTP configuré pour HTTPS et respecte `NO_PROXY` ; en accès direct il vérifie les adresses publiques des éditeurs. Sur Mac, le lanceur proposé dans l’interface locale permet de reprendre une prévisualisation depuis le Terminal avec le même profil et le même historique.
@@ -59,6 +63,7 @@ Les recherches sont persistées en SQLite. Le suivi personnel est conservé dans
 | `GET /health` | Disponibilité du processus et version |
 | `GET /api/metrics` | Indicateurs et dernière recherche pour un dashboard |
 | `POST /api/runs` avec `{}` | Lancement d’une recherche, réponse 202 ou 409 lorsqu’une recherche est active |
+| `POST /api/search/clear` avec `{"confirm":true}` | Effacement de l’historique et des résultats sans suivi. Répond 409 pendant une recherche |
 | `GET /api/runs/{id}` | Progression, diagnostics et résultat |
 | `GET /api/state` | Annonces, suivi local, réglages et recherches récentes |
 | `GET` ou `PUT /api/settings` | Lecture ou enregistrement du profil |
