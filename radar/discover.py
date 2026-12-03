@@ -22,6 +22,11 @@ _GONE = re.compile(r"(?:cette annonce|cette offre|ce bien|ce logement|cet appart
 _CHALLENGE = re.compile(r"just a moment|checking your browser|verify (?:that )?you are human|verifiez que vous etes (?:un )?humain|access denied|attention required . cloudflare|confirmez que vous etes humain")
 _SKIP = {"script", "style", "svg", "nav", "footer", "noscript", "template", "form"}
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+_RELATED = re.compile(r"(?:simil(?:ar|air)|recommend|recommand|related|suggestion|breadcrumb|fil-ariane|sidebar|footer|navigation|menu|newsletter|cookie|carousel|advertis|contact-agent|agency-description)", re.I)
+_AFTER_LISTING = re.compile(
+    r"\b(?:biens?|annonces?|logements?|offres?)\s+similaires?\b|\b(?:ces annonces (?:peuvent|pourraient)|"
+    r"vous (?:aimerez|pourriez aimer) (?:aussi|également)|découvrez nos autres (?:biens|offres)|"
+    r"à propos de (?:cette |l[’'])agence|présentation de l[’']agence|questions fréquentes)", re.I)
 
 
 class Page(HTMLParser):
@@ -31,6 +36,9 @@ class Page(HTMLParser):
         self.links, self.jsonld, self.headings, self.words = [], [], [], []
         self.meta = {}
         self.title_bits = []
+        self.lease_words, self.lease_jsonld = [], []
+        self.main_lease_words = []
+        self.lease_heading = None
         self.feed(html)
         self.close()
 
@@ -47,7 +55,16 @@ class Page(HTMLParser):
                 self.headings.append(own_heading)
             anchor = {"href": at.get("href"), "rel": at.get("rel") or "", "text": []} if tag == "a" else inherited.get("a")
             ld = [] if tag == "script" and "ld+json" in (at.get("type") or "").lower() else inherited.get("ld")
-            self.stack.append(dict(tag=tag, hidden=inherited.get("hidden") or tag in _SKIP or "hidden" in at or at.get("aria-hidden") == "true", h1=own_heading, a=anchor, ld=ld, title=tag == "title" or inherited.get("title")))
+            hidden = inherited.get("hidden") or tag in _SKIP or "hidden" in at or at.get("aria-hidden") == "true"
+            ancillary = (inherited.get("ancillary") or tag in {"a", "aside", "nav", "footer", "form"}
+                         or at.get("role") in {"navigation", "complementary", "banner", "dialog", "contentinfo"}
+                         or _RELATED.search(" ".join(at.get(k) or "" for k in ("id", "class", "data-testid"))))
+            main = inherited.get("main") or tag == "main" or at.get("role") == "main"
+            primary = main or inherited.get("primary") or at.get("itemprop") == "description"
+            if tag == "h1" and self.lease_heading is None and not hidden and not ancillary:
+                self.lease_heading = own_heading
+            self.stack.append(dict(tag=tag, hidden=hidden, ancillary=ancillary, primary=primary, main=main, h1=own_heading,
+                                   a=anchor, ld=ld, title=tag == "title" or inherited.get("title")))
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -66,7 +83,10 @@ class Page(HTMLParser):
                     self.links.append((a["href"], " ".join(a["text"]), a["rel"]))
                 if node["tag"] == "script" and node["ld"]:
                     try:
-                        self.jsonld.append(json.loads("".join(node["ld"])))
+                        data = json.loads("".join(node["ld"]))
+                        self.jsonld.append(data)
+                        if not node["ancillary"]:
+                            self.lease_jsonld.append(data)
                     except (ValueError, RecursionError):
                         pass
             del self.stack[i:]
@@ -87,6 +107,10 @@ class Page(HTMLParser):
             if node.get("h1") is not None:
                 node["h1"].append(s)
             self.words.append(s)
+            if not node.get("ancillary") and (node.get("primary") or self.lease_heading is not None):
+                self.lease_words.append(s)
+                if node.get("main"):
+                    self.main_lease_words.append(s)
 
 
 def nodes(tree, depth=0):
@@ -207,11 +231,53 @@ def _text_for(page):
     return title, description, body, text, item, meta_title
 
 
+def _lease_text(page, url):
+    # Catalogues in JSON-LD ItemList and adjacent recommendations describe other homes.
+    # Traverse only the publisher's main entity and the item attached to its own offer.
+    def descriptions(tree, depth=0):
+        if depth > 16:
+            return
+        if isinstance(tree, list):
+            for entry in tree:
+                yield from descriptions(entry, depth + 1)
+        if not isinstance(tree, dict):
+            return
+        entry_types = types(tree)
+        if entry_types & {"itemlist", "listitem", "breadcrumblist"}:
+            return
+        if entry_types & _TYPES and tree.get("description"):
+            href = tree.get("url") or tree.get("@id")
+            yield (href if isinstance(href, str) else "", clean(tree["description"]))
+        for field in ("@graph", "mainEntity", "itemOffered", "offers"):
+            if field in tree:
+                yield from descriptions(tree[field], depth + 1)
+
+    def identity(value):
+        address = urlsplit(value)
+        return (address.hostname or "").removeprefix("www."), address.path.rstrip("/")
+
+    matched, unnamed = [], []
+    for href, description in descriptions(page.lease_jsonld):
+        if not href:
+            unnamed.append(description)
+        else:
+            try:
+                if identity(urljoin(url, href)) == identity(url):
+                    matched.append(description)
+            except ValueError:
+                continue
+    # Multiple unlabelled, distinct descriptions cannot safely be attributed to this home.
+    structured = matched or (unnamed[:1] if len(set(unnamed)) == 1 else [])
+    visible = _AFTER_LISTING.split(" ".join(page.main_lease_words or page.lease_words), maxsplit=1)[0]
+    heading = " ".join(page.lease_heading or [])
+    return "\n".join(dict.fromkeys(part for part in (heading, *structured, visible) if part))[:22000]
+
+
 def _price(text, item, page, title):
     amount = _AMOUNT + r"\s*(?:€|euros?)"
     # Explicit all-inclusive amounts precede base rent and unrelated euro amounts.
     checks = [
-        (r"(?:loyer[^€.;]{0,40}charges (?:comprises|incluses)|loyer (?:mensuel )?cc)\s*[:=]?\s*" + amount, "CC"),
+        (r"(?:loyer[^€.;]{0,40}charges (?:comprises|incluses)|loyer (?:mensuel )?cc\*?(?:\s*/\s*mois)?)\s*[:=]?\s*" + amount, "CC"),
         (amount + r"\s*(?:(?:/\s*mois|par mois)\s*)?(?:charges (?:comprises|incluses)|c\.?c\.?)\b", "CC"),
         (r"(?:loyer (?:mensuel )?hors charges|loyer de base|loyer (?:mensuel )?hc)\s*[:=]?\s*" + amount, "HC"),
         (amount + r"\s*(?:/\s*mois\s*)?(?:hors charges|h\.?c\.?)\b", "HC"),
@@ -281,8 +347,10 @@ def parse_listing(url, html, *, communes=()):
     # Inspect the primary heading/description; do not infer availability from a challenge or catalogue.
     if _CHALLENGE.search(fold(title + " " + body[:380])):
         return dict(row, outcome="blocked", reason="Page de contrôle d’accès.")
-    if _GONE.search(fold(title + " " + description + " " + body[:1700])):
-        return dict(row, outcome="unavailable", reason="Le site indique le retrait ou la location de cette annonce.")
+    availability_text = fold(title + " " + description + " " + body[:1700])
+    if (re.search(r"\bdeja louee?\b$", fold(title)) or _GONE.search(availability_text)
+            or re.search(r"\bannonce (?:actuellement )?en pause\b", availability_text)):
+        return dict(row, outcome="unavailable", reason="Le site signale que cette annonce est indisponible.")
     if not is_detail(url):
         return dict(row, reason="La destination n’est pas une fiche individuelle reconnue.")
     address = item.get("address")
@@ -332,7 +400,7 @@ def parse_listing(url, html, *, communes=()):
     if re.search(r"\b(?:a vendre|vente)\b", fold(title + " " + meta_title)):
         outcome = "unverified"
     return dict(row, city=city, propertyType=property_type, rooms=rooms, price=price, price_basis=basis, area=area, bedrooms=bedrooms, floor=floor,
-                garage=_parking(normalized), title=title[:350], text=text[:5600], outcome=outcome,
+                garage=_parking(normalized), title=title[:350], text=text[:5600], leaseText=_lease_text(page, url), outcome=outcome,
                 reason="Fiche locative publiée ; disponibilité à confirmer." if outcome == "active" else "Données insuffisantes pour identifier une fiche locative publiée.")
 
 

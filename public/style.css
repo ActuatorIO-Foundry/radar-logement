@@ -600,6 +600,7 @@ tbody tr:hover {
 .form-field {
   display: grid;
   gap: 6px;
+  min-width: 0;
 }
 .form-section {
   padding: 18px 20px;
@@ -1132,7 +1133,6 @@ dd {
 .first-section { border-top: 0; }
 .form-section h2 { margin-bottom: 12px; }
 .profile-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); }
-.lease-check { margin-top: 15px; }
 .amenities { margin: 0; }
 .amenities legend { font-size: 20px; letter-spacing: -.025em; }
 #towns {
@@ -1154,6 +1154,7 @@ textarea:focus-visible { outline: 3px solid #ae642e; outline-offset: 3px; }
 .match-detail ul { margin: 0; padding-left: 1.2rem; font-size: 13px; line-height: 1.55; }
 .compare-toggle { color: var(--green); background: var(--card); border: 1px solid var(--line); min-height: 30px; padding: 5px 8px; font: inherit; }
 @media (max-width: 700px) {
+  .lease-options { grid-template-columns: minmax(0, 1fr); }
   .onboarding { grid-template-columns: 1fr; }
   .onboarding aside { padding: 16px 20px; }
   .panel-head:has(.listing-actions) { align-items: start; flex-direction: column; }

@@ -5,6 +5,7 @@ import math
 import re
 import unicodedata
 
+from .lease import PERIOD_LABELS, iso_day
 from .sources import city_match, fold
 
 
@@ -29,7 +30,7 @@ def defaults():
     return dict(propertyType="any", minRooms=None, maxRooms=None,
                 minBedrooms=2, minArea=None, groundFloor="exclude", furnishing="any",
                 parking="any", minGarageLength=None, minGarageWidth=None, minGarageDoorWidth=None,
-                maxDpe=None, elevatorFromFloor=None, amenities=[], longTerm=True)
+                maxDpe=None, elevatorFromFloor=None, amenities=[], longTerm=True, leasePeriod="annual", moveInBy=None)
 
 
 def validate(criteria):
@@ -69,6 +70,13 @@ def validate(criteria):
         result["maxDpe"] = dpe.upper()
     if type(result["longTerm"]) is not bool:
         raise ValueError("Le choix de location longue durée doit être vrai ou faux.")
+    if "leasePeriod" not in criteria:
+        result["leasePeriod"] = "annual" if result["longTerm"] else "any"
+    if result["leasePeriod"] not in ("any", "annual", "temporary", "seasonal"):
+        raise ValueError("Choisis un type de période de location valide.")
+    result["longTerm"] = result["leasePeriod"] == "annual"
+    if result["moveInBy"] is not None and not iso_day(result["moveInBy"]):
+        raise ValueError("Indique une date limite d’entrée valide au format AAAA-MM-JJ.")
     amenities = result["amenities"]
     if not isinstance(amenities, list) or any(not isinstance(a, str) or a not in AMENITY_LABELS for a in amenities):
         raise ValueError("La liste des équipements contient une valeur inconnue.")
@@ -343,15 +351,29 @@ def evaluate(fresh_listing, settings):
         else:
             satisfies = True if lift is True else False if lift is False and _number(floor) else None
             require(satisfies, f"Ascenseur à partir de l’étage {elevator_floor}")
-    if criteria["longTerm"]:
-        if row.get("seasonal") is True or row.get("longTerm") is False:
-            require(False, "Location longue durée", "bail temporaire signalé")
+    period = criteria["leasePeriod"]
+    lease_conflict = False
+    if period != "any":
+        actual = row.get("leasePeriod")
+        label = "Période recherchée · " + PERIOD_LABELS[period]
+        if actual == "limited" and period in ("temporary", "seasonal"):
+            satisfies = None
         else:
-            require(True if row.get("longTerm") is True else None, "Location longue durée")
+            satisfies = actual == period if actual in PERIOD_LABELS else None
+        detail = PERIOD_LABELS.get(actual, "durée du bail à confirmer")
+        if period == "annual" and row.get("secondaryOnly") is True:
+            satisfies, detail = False, "location réservée à une résidence secondaire"
+        require(satisfies, label, detail)
+        lease_conflict = satisfies is False
+    if criteria["moveInBy"]:
+        available = iso_day(row.get("availableFrom"))
+        require(available <= criteria["moveInBy"] if available else None,
+                "Entrée au plus tard le " + criteria["moveInBy"],
+                "disponible à partir du " + available if available else "date d’entrée à confirmer")
     amenities = row.get("amenities")
     for key in criteria["amenities"]:
         prefer(amenities.get(key) if isinstance(amenities, dict) else None, AMENITY_LABELS[key])
     status = "excluded" if conflicts else "review" if missing else "candidate"
     return dict(status=status, matched=matched, missing=missing, conflicts=conflicts,
                 preferences=preferences, preferenceHits=hits, preferenceKnown=known,
-                budget=budget, requirementCount=len(matched) + len(missing) + len(conflicts) - 1)
+                budget=budget, leaseConflict=lease_conflict, requirementCount=len(matched) + len(missing) + len(conflicts) - 1)

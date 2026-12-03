@@ -1,9 +1,11 @@
 """Public rental catalogues and the individual-ad paths each publisher uses."""
 from dataclasses import dataclass
+from itertools import zip_longest
 import re
 import unicodedata
 from urllib.parse import urlsplit
 
+from . import localities
 
 def fold(value):
     text = unicodedata.normalize("NFKD", str(value).casefold().replace("œ", "oe").replace("æ", "ae"))
@@ -17,7 +19,8 @@ CITY_NAMES = (
     "La Valette-du-Var", "La Garde", "La Farlède", "La Crau", "Solliès-Pont",
     "Solliès-Toucas", "Solliès-Ville", "Cuers", "Belgentier", "Signes",
     "Cuges-les-Pins", "Méounes-lès-Montrieux", "Pierrefeu-du-Var", "Le Pradet",
-    "Puget-Ville", "Carqueiranne", "Hyères", "Vidauban", "Lorgues",
+    "Puget-Ville", "Carqueiranne", "Hyères", "La Londe-les-Maures",
+    "Bormes-les-Mimosas", "Vidauban", "Lorgues",
 )
 LOCALITIES = {fold(city): city for city in CITY_NAMES}
 REGIONAL_GROUPS = {
@@ -26,7 +29,9 @@ REGIONAL_GROUPS = {
     'Centre': ('Ollioules', 'Six-Fours-les-Plages', 'La Seyne-sur-Mer',
                'Saint-Mandrier-sur-Mer', 'Toulon', 'Le Revest-les-Eaux'),
     'Est': ('La Valette-du-Var', 'La Garde', 'La Farlède', 'La Crau',
-            'Solliès-Pont', 'Solliès-Toucas', 'Solliès-Ville', 'Cuers'),
+            'Solliès-Pont', 'Solliès-Toucas', 'Solliès-Ville', 'Cuers',
+            'Hyères', 'Carqueiranne', 'Le Pradet', 'La Londe-les-Maures', 'Bormes-les-Mimosas',
+            'Pierrefeu-du-Var', 'Puget-Ville', 'Belgentier'),
 }
 CITY_GROUP = {fold(city): zone for zone, cities in REGIONAL_GROUPS.items() for city in cities}
 CUSTOM_ZONE = "Autres communes"
@@ -114,6 +119,8 @@ class Publisher:
 
 
 # An exact domain (and its www alias) is used. New publishers require explicit review.
+_DWELLING = r"(?:appartement|studio|duplex|loft|maison|villa)"
+_LOCAL_RENTAL = rf"/location/\d+-[\w-]+/{_DWELLING}/\d+-[\w-]+/?$"
 PUBLISHERS = (
     Publisher("Beausset Immo", "beausset-immo.com", r"/biens/[^/]+/?$"),
     Publisher("Miralles Immobilier", "miralles-immo.fr", r"/location/[^/]+/[\w-]+\.htm$"),
@@ -121,6 +128,10 @@ PUBLISHERS = (
     Publisher("Agence Joly", "agencejoly.com", r"/location/.+/\d+-[^/]+/?$"),
     Publisher("Six Fours Immo", "sixfoursimmo.fr", r"/location/.+/\d+-[^/]+/?$"),
     Publisher("JCG Immo", "jcgimmo.com", r"/location/.+/\d+-[^/]+/?$"),
+    Publisher("Victoria Immobilier", "victoria-immobilier.com", _LOCAL_RENTAL),
+    Publisher("SUD PROD IMMO", "sudprodimmo.com", _LOCAL_RENTAL),
+    Publisher("Agence des Îles d’Hyères", "agencedesilesdhyeres.fr",
+              rf"/location/\d+-[\w-]+/\d+-[\w-]+/\d+-{_DWELLING}/[\w-]+/\d+-[\w-]+/?$"),
     Publisher("Dufour Immobilier", "dufour.immo", r"/immobilier/[^/]*location-fr_l[a-z]\d+\.htm$"),
     Publisher("Orpi", "orpi.com", r"/annonce-location-(?:appartement|maison|villa|duplex|loft)[^/]+/?$"),
     Publisher("Laforêt", "laforet.com", r"/agence-immobiliere/[^/]+/louer/[^/]+/[^/]+-\d+/?$"),
@@ -189,10 +200,25 @@ CATALOGUES = {
     ),
 }
 
+# Local agencies publish a single multi-town catalogue. Consult it once per batch,
+# only when at least one of the selected Var towns belongs to its catchment.
+EAST_AGENCIES = {
+    "https://www.victoria-immobilier.com/location/1": (
+        "Hyères", "La Crau", "La Garde", "Carqueiranne", "La Londe-les-Maures", "Le Pradet"),
+    "https://www.agencedesilesdhyeres.fr/location/1": (
+        "Hyères", "La Crau", "Carqueiranne", "Bormes-les-Mimosas"),
+    "https://www.sudprodimmo.com/location/1": (
+        "Hyères", "Pierrefeu-du-Var", "Cuers", "Puget-Ville", "Solliès-Pont",
+        "Solliès-Toucas", "Belgentier", "La Farlède"),
+}
+
 
 def catalogues(zone, cities, *, property_type="any"):
     # Origin selection is driven by actual towns, including in custom or migrated groups.
-    regional, national = [], []
+    regional, by_city = [], []
+    east = {fold(town_name(city)) for city in cities if regional_group(city) == "Est"}
+    local = [url for url, towns in EAST_AGENCIES.items() if any(fold(town) in east for town in towns)]
+    search_types = {"apartment": ("appartement",), "house": ("maison",)}.get(property_type, ("appartement", "maison"))
     # A homonymous town in another department should not trigger the Var agencies.
     groups = dict.fromkeys(regional_group(city) for city in cities)
     for group in groups:
@@ -205,19 +231,30 @@ def catalogues(zone, cities, *, property_type="any"):
             continue
         district = _DISTRICT.fullmatch(name)
         slug = fold(district[1] if district else name).replace(" ", "-")
+        urls = []
+        if regional_group(city) == "Est":
+            place = next((p for p in localities.by_name(name) if p['department'] == '83'), None)
+            if place and place['postcodes']:
+                locality = f"{slug}-{place['postcodes'][0]}"
+                urls.extend(f"https://www.lesiteimmo.com/louer/{kind}/{locality}" for kind in search_types)
         if property_type != "house":
-            national.extend((f"https://www.orpi.com/location-immobiliere-{slug}/louer-appartement/",
-                             f"https://www.century21.fr/annonces/location-appartement/v-{slug}/"))
+            urls.extend((f"https://www.orpi.com/location-immobiliere-{slug}/louer-appartement/",
+                         f"https://www.century21.fr/annonces/location-appartement/v-{slug}/"))
         if property_type != "apartment":
-            national.append(f"https://www.orpi.com/location-immobiliere-{slug}/louer-maison/")
+            urls.append(f"https://www.orpi.com/location-immobiliere-{slug}/louer-maison/")
         if property_type == "house":
-            national.append(f"https://www.century21.fr/annonces/location-maison/v-{slug}/")
-    # Consult house catalogues first when time is bounded and this is the requested dwelling.
+            urls.append(f"https://www.century21.fr/annonces/location-maison/v-{slug}/")
+        first = len(by_city) % len(urls)
+        by_city.append(urls[first:] + urls[:first])
+    # One catalogue per town and different publishers first, so slow origins don't
+    # eat the whole time budget before the newly selected towns have a turn.
+    national = [url for turn in zip_longest(*by_city) for url in turn if url]
+    agencies = local + regional
     if property_type == "house":
-        result = national + [url for url in regional if "appartement" not in url]
+        streams = (national, [url for url in agencies if "appartement" not in url])
     else:
-        result = regional + national
-    return tuple(dict.fromkeys(result))
+        streams = (agencies, national)
+    return tuple(dict.fromkeys(url for turn in zip_longest(*streams) for url in turn if url))
 
 
 def regional_group(city):

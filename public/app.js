@@ -138,6 +138,18 @@ const verificationText = {
   manual: 'Saisie personnelle · publication non vérifiée',
   unverified: 'Contrôle incertain',
 };
+const leaseLabels = {
+  annual: 'Location à l’année',
+  temporary: 'Bail temporaire',
+  seasonal: 'Location saisonnière',
+  limited: 'Durée limitée, type à préciser',
+  unknown: 'Durée à confirmer',
+};
+function listingLeasePeriod(row) {
+  if (Object.hasOwn(leaseLabels, row.leasePeriod)) return row.leasePeriod;
+  if (row.seasonal === true || row.longTerm === false) return 'limited';
+  return row.longTerm === true ? 'annual' : 'unknown';
+}
 const scoreCriteria = {
   requirements: 'Exigences du profil',
   preferences: 'Préférences',
@@ -159,6 +171,7 @@ const defaultFilters = () => ({
   text: '',
   budget: 'all',
   garage: 'all',
+  leasePeriod: 'all',
   status: 'open',
   followup: 'all',
   sort: 'match',
@@ -270,6 +283,11 @@ function renderNotice() {
       safe(ui.message) +
       '</span><button type="button" class="ghost" data-action="clear-message">Fermer</button></div>';
   else target.innerHTML = '';
+  if (ui.data?.settings && !ui.data.settings.criteria?.leasePeriod) {
+    const macLauncher = ui.data.recovery?.macLauncher === '/api/recovery/macos.zip';
+    target.insertAdjacentHTML('beforeend', '<div class="banner"><span>Les nouveaux filtres de durée seront disponibles après le redémarrage du serveur Radar.</span>' +
+      (macLauncher ? '<a class="secondary" href="/api/recovery/macos.zip" download>Télécharger le lanceur Mac</a>' : '') + '</div>');
+  }
 }
 async function refresh() {
   try {
@@ -518,6 +536,8 @@ function listingsPanel(origin) {
       ],
       f.garage,
     ) +
+    filterControl('leasePeriod', 'Durée annoncée',
+      [['all', 'Toutes les durées'], ...Object.entries(leaseLabels)], f.leasePeriod) +
     filterControl(
       'status',
       'Statut',
@@ -560,6 +580,7 @@ function resultRows(origin) {
     q = normalize(f.text);
   const rows = ui.data.listings.filter((row) => {
     if (!inView(row, origin)) return false;
+    if (f.leasePeriod !== 'all' && listingLeasePeriod(row) !== f.leasePeriod) return false;
     if (window.RadarFollowup && !window.RadarFollowup.matches(row, f.followup)) return false;
     if (f.status === 'open' && !qualified(row)) return false;
     if (!['open', 'all'].includes(f.status) && row.status !== f.status) return false;
@@ -619,6 +640,8 @@ function resultRow(row) {
     meta = [
       row.city,
       numeric(row.area) ? Number(row.area).toLocaleString('fr-FR') + ' m²' : null,
+      leaseLabels[listingLeasePeriod(row)],
+      row.availableFrom ? 'Libre à partir du ' + formatDate(row.availableFrom) : null,
       row.verification && row.verification !== 'active' ? verificationText[row.verification] : null,
     ]
       .filter(Boolean)
@@ -681,7 +704,7 @@ function paintResults() {
         ? 'Aucun dossier initial chargé'
         : dnsFailure ? 'Collecte interrompue' : 'Aucune annonce issue des recherches';
     const body = filtered
-      ? 'Élargissez le budget, le stationnement ou le statut pour revoir les annonces de cette vue.'
+      ? 'Modifiez les filtres pour revoir les annonces de cette vue.'
       : archived
         ? 'Le dossier historique est vide.'
         : dnsFailure ? 'Vous pouvez ajouter une annonce manuellement pendant l’interruption.' :
@@ -934,7 +957,8 @@ function draftSettings() {
         propertyType: 'any', minRooms: null, maxRooms: null,
         minBedrooms: 2, minArea: null, groundFloor: 'exclude', furnishing: 'any', parking: 'any',
         maxDpe: null, elevatorFromFloor: null, minGarageLength: null, minGarageWidth: null,
-        minGarageDoorWidth: null, longTerm: true, ...s.criteria,
+        minGarageDoorWidth: null, moveInBy: null,
+        leasePeriod: s.criteria?.longTerm === false ? 'any' : 'annual', ...s.criteria,
         amenities: [...list(s.criteria?.amenities)],
       },
       dirty: false,
@@ -981,6 +1005,14 @@ function integrations() {
     '<p class="hint">Le bouton Exporter de chaque liste télécharge les résultats filtrés au format CSV sur cet appareil.</p></div></section>'
   );
 }
+function otherRentalSites() {
+  const inVar = list(ui.data.settings.geoAreas).some(area => area.department === '83');
+  return '<section class="panel"><div class="panel-head"><h2>Logements sociaux et intermédiaires</h2></div>' +
+    '<div class="form-section"><p class="desc">Consultez les offres et vérifiez votre éligibilité auprès de ces organismes.</p><div class="btns">' +
+    (inVar ? '<a class="secondary" target="_blank" rel="noopener noreferrer" href="https://www.varhabitat.com/annonces/locations/">Locations de Var Habitat</a>' : '') +
+    '<a class="secondary" target="_blank" rel="noopener noreferrer" href="https://logement-actionlogement.fr/welcome">Offres Action Logement</a>' +
+    '<a class="secondary" target="_blank" rel="noopener noreferrer" href="https://www.actionlogement.fr/guides/trouver-un-logement/faire-sa-demande-de-logement">Demande de logement social et AL’in</a></div></div></section>';
+}
 function settings() {
   const d = draftSettings(), c = d.criteria;
   const numberField = (id, label, value, min, attrs = '', step = 1) =>
@@ -996,6 +1028,12 @@ function settings() {
     '<div class="form-section"><h2>Budget mensuel</h2><p class="desc">Indiquez les montants charges comprises, stationnement inclus.</p>' +
     '<div class="form-grid">' + numberField('budgetTarget', 'Budget cible (€)', d.budgetTarget, 1, 'max="20000" required') +
     numberField('budgetMax', 'Plafond exploratoire (€)', d.budgetMax, 1, 'max="20000" required') + '</div></div>' +
+    '<div class="form-section"><h2>Durée et disponibilité</h2><div class="form-grid lease-options">' +
+    select('leasePeriod', 'Durée de location recherchée', [['annual', 'À l’année · résidence principale'],
+      ['temporary', 'Temporaire · étudiant, mobilité ou durée limitée'], ['seasonal', 'Saisonnière · vacances'], ['any', 'Toutes les durées']]) +
+    '<label class="form-field"><span>Emménagement au plus tard le (facultatif)</span><input id="moveInBy" type="date" data-criterion="moveInBy" value="' +
+    safe(c.moveInBy) + '"></label></div>' +
+    '<p class="hint">Pour vous installer plusieurs années, choisissez « À l’année ». Les baux temporaires et les locations de vacances seront écartés. Une durée non précisée restera à vérifier.</p></div>' +
     '<div class="form-section"><h2>Caractéristiques du logement</h2><div class="form-grid profile-grid">' +
     select('propertyType', 'Type de bien', [['any', 'Indifférent'], ['apartment', 'Appartement'], ['house', 'Maison']]) +
     numberField('minRooms', 'Pièces principales minimum', c.minRooms, 1, 'data-criterion="minRooms" max="100" placeholder="Sans minimum"') +
@@ -1007,8 +1045,7 @@ function settings() {
     select('parking', 'Stationnement minimal', [['any', 'Indifférent'], ['space', 'Place de stationnement'], ['garage', 'Garage'], ['closed', 'Box fermé']]) +
     select('maxDpe', 'Pire classe DPE acceptée', [['', 'Indifférente'], ...Array.from('ABCDEFG', grade => [grade, grade])]) +
     numberField('elevatorFromFloor', 'Ascenseur exigé à partir de l’étage', c.elevatorFromFloor, 1, 'data-criterion="elevatorFromFloor" placeholder="Indifférent"') +
-    '</div><label class="check lease-check"><input type="checkbox" data-criterion="longTerm"' + (c.longTerm ? ' checked' : '') +
-    '>Location longue durée exigée</label></div>' +
+    '</div></div>' +
     '<div class="form-section"><h2>Dimensions minimales du garage</h2>' +
     '<p class="desc">Renseignez les mesures utiles à votre véhicule. Chaque champ est facultatif.</p>' +
     '<div class="form-grid profile-grid">' + garageDimensions.map(({ minimum, label }) =>
@@ -1022,7 +1059,7 @@ function settings() {
     '<div class="form-section form-foot"><button class="primary" type="submit" ' + (ui.pendingSettings ? 'disabled' : '') + '>' +
     (ui.pendingSettings ? 'Enregistrement…' : 'Enregistrer mon profil') +
     '</button><span class="hint" id="settings-feedback" role="status">' + (d.dirty ? 'Modifications en attente.' : '') +
-    '</span></div></form>' + integrations();
+    '</span></div></form>' + otherRentalSites() + integrations();
 }
 async function saveSettings() {
   if (ui.pendingSettings) return;
@@ -1048,6 +1085,15 @@ async function saveSettings() {
     $('#commune-query').focus();
     return;
   }
+  const criteria = { ...d.criteria, longTerm: d.criteria.leasePeriod === 'annual' };
+  if (!ui.data.settings.criteria?.leasePeriod) {
+    if (criteria.moveInBy || !['annual', 'any'].includes(criteria.leasePeriod)) {
+      feedback.textContent = 'Redémarrez Radar pour enregistrer cette durée ou cette date.';
+      return;
+    }
+    delete criteria.moveInBy;
+    delete criteria.leasePeriod;
+  }
   ui.pendingSettings = true;
   ui.error = '';
   ui.message = '';
@@ -1059,7 +1105,7 @@ async function saveSettings() {
       ...(!Array.isArray(ui.data.settings.geoAreas) && d.geography.areas.every(area => !area.code)
         ? {communes: d.geography.areas.map(area => area.name)}
         : {geoAreas: window.RadarCommunes.payload(d.geography)}),
-      criteria: d.criteria,
+      criteria,
     });
     ui.settingsDraft = null;
     ui.message = 'Profil enregistré.';
@@ -1110,6 +1156,10 @@ function showDetail(id) {
   const facts = [
     ['Référence', r.id],
     ['Commune', r.city || 'Non renseignée'],
+    ['Durée de location', leaseLabels[listingLeasePeriod(r)]],
+    ...(r.leaseEvidence ? [['Mention dans l’annonce', r.leaseEvidence]] : []),
+    ...(r.secondaryOnly === true ? [['Usage du logement', 'Résidence secondaire uniquement']] : []),
+    ['Disponible à partir du', r.availableFrom ? formatDate(r.availableFrom) : 'Date à confirmer'],
     [
       'Prix affiché',
       numeric(r.listedPrice) || numeric(r.price)
@@ -1276,6 +1326,10 @@ function exportCsv() {
     'Référence',
     'Titre',
     'Commune',
+    'Durée de location',
+    'Mention sur la durée',
+    'Usage annoncé',
+    'Disponible à partir du',
     'Type de bien',
     'Pièces principales',
     'Chambres',
@@ -1304,6 +1358,10 @@ function exportCsv() {
       r.id,
       r.title,
       r.city,
+      leaseLabels[listingLeasePeriod(r)],
+      r.leaseEvidence ?? '',
+      r.secondaryOnly === true ? 'Résidence secondaire uniquement' : '',
+      r.availableFrom ?? '',
       ({apartment: 'Appartement', house: 'Maison'})[r.propertyType] || '',
       r.rooms ?? '',
       r.bedrooms ?? '',

@@ -7,6 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from . import pipeline
+from .lease import PERIOD_LABELS, iso_day
 from .preferences import AMENITY_LABELS, PROPERTY_TYPES
 from .sources import city_name
 from .store import encode, now
@@ -15,7 +16,7 @@ GARAGE_MEASURES = {"garageLength": "la longueur intérieure du garage",
                   "garageWidth": "la largeur intérieure du garage",
                   "garageDoorWidth": "la largeur utile de la porte du garage"}
 FIELDS = {"title", "city", "url", "price", "priceBasis", "area", "bedrooms", "floor", "propertyType", "rooms", "amenities",
-          "garage", "lease", "text", "dpe", "furnishing", "elevator", *GARAGE_MEASURES}
+          "garage", "lease", "availableFrom", "text", "dpe", "furnishing", "elevator", *GARAGE_MEASURES}
 
 
 def _text(payload, key, label, maximum, required=False):
@@ -94,7 +95,12 @@ def _listing(payload):
         name not in AMENITY_LABELS or type(value) is not bool for name, value in amenities.items()
     ):
         raise ValueError("Vérifie les équipements renseignés.")
-    lease = _choice(payload, "lease", ("longTerm", "seasonal"))
+    lease = _choice(payload, "lease", ("longTerm", *PERIOD_LABELS))
+    if lease == "longTerm":
+        lease = "annual"
+    available = payload.get("availableFrom")
+    if available is not None and not iso_day(available):
+        raise ValueError("Indique une date de disponibilité valide au format AAAA-MM-JJ.")
     date = now()
     row = {
         "id": "manual-" + hashlib.sha256(pipeline.normalize_url(url).encode()).hexdigest()[:24],
@@ -109,13 +115,12 @@ def _listing(payload):
         "bedrooms": _number(payload, "bedrooms", "les chambres", minimum=0, integer=True),
         "floor": _number(payload, "floor", "l’étage", integer=True),
         "garage": _choice(payload, "garage", ("none", "space", "garage", "closed")) or "unknown",
-        "longTerm": lease == "longTerm" if lease else None,
-        "seasonal": lease == "seasonal" if lease else None,
+        "leasePeriod": lease, "availableFrom": available, "longTerm": None, "seasonal": None,
         "dpe": _choice(payload, "dpe", tuple("ABCDEFG")), "elevator": elevator, "furnishing": furnishing,
     }
     for key, label in GARAGE_MEASURES.items():
         row[key] = _number(payload, key, label, minimum=0.1, maximum=30)
-    row.update(pipeline.fresh_facts({**row, "text": text}))
+    row.update(pipeline.fresh_facts({**row, "text": text}, observed_on=date[:10]))
     return row
 
 

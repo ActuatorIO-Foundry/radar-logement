@@ -14,6 +14,12 @@
         <div class="form-grid">
           <label class="form-field"><span>Titre *</span><input name="title" maxlength="200" required></label>
           <label class="form-field"><span>Commune *</span><input name="city" maxlength="90" required></label>
+          <label class="form-field"><span>Durée de location annoncée</span><select name="lease">
+            <option value="unknown">À confirmer</option><option value="annual">À l’année · résidence principale</option>
+            <option value="temporary">Temporaire · étudiant, mobilité ou durée limitée</option>
+            <option value="seasonal">Saisonnière · vacances</option>
+            <option value="limited">Durée limitée, type à préciser</option></select></label>
+          <label class="form-field"><span>Disponible à partir du</span><input name="availableFrom" type="date"></label>
           <label class="form-field"><span>Loyer mensuel (€)</span><input name="price" type="number" step="0.01" min="0.01"></label>
           <label class="form-field"><span>Charges du loyer</span><select name="priceBasis">
             <option value="unknown">À confirmer</option><option value="CC">Charges comprises</option>
@@ -43,11 +49,8 @@
         </div>
       </details>
       <details class="form-section">
-        <summary>Bail, confort et description</summary>
+        <summary>Confort et description</summary>
         <div class="form-grid">
-          <label class="form-field"><span>Durée du bail</span><select name="lease">
-            <option value="unknown">À confirmer</option><option value="longTerm">Résidence principale longue durée</option>
-            <option value="seasonal">Location saisonnière ou temporaire</option></select></label>
           <label class="form-field"><span>Ameublement</span><select name="furnishing">
             <option value="unknown">À confirmer</option><option value="unfurnished">Location vide</option>
             <option value="furnished">Location meublée</option></select></label>
@@ -89,6 +92,7 @@
     event.preventDefault();
     if (submit.disabled) return;
     const payload = Object.fromEntries(new FormData(form));
+    if (!payload.availableFrom) delete payload.availableFrom;
     for (const { name: key } of form.querySelectorAll('input[type="number"]')) {
       if (payload[key] === '') delete payload[key];
       else payload[key] = Number(payload[key]);

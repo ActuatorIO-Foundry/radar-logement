@@ -8,7 +8,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from . import preferences
+from . import preferences, lease
 from .discover import discover, inspect_listing
 from .public_http import DNS_FAILURE
 from .sources import fold as fold_text, selected_city
@@ -104,21 +104,6 @@ def text_facts(row):
     body = fold(row.get("text"))
     text = fold(title) + " " + body
     facts = {}
-    def positive_mention(pattern):
-        for match in re.finditer(r"\b(?:" + pattern + r")\b", text):
-            before = text[max(0, match.start() - 35):match.start()]
-            if not re.search(r"\b(?:pas de|aucun[e]?|non|hors|sans|impossible en) $", before):
-                return True
-        return False
-
-    if row.get("seasonal") is True or positive_mention(
-            r"bail (?:de )?mobilite|bail etudiant|location (?:uniquement )?saisonniere|"
-            r"location de vacances|de septembre a juin|de septembre a mai|a la semaine"):
-        facts["seasonal"] = True
-    if row.get("longTerm") is True or positive_mention(
-            r"residence principale|location (?:vide |meublee )?a l annee|location longue duree|"
-            r"bail (?:de )?(?:3 ans|trois ans|d habitation)"):
-        facts["longTerm"] = True
     if row.get("floor") is None:
         match = re.search(r"\b([1-9]\d?)\s*(?:er|ere|eme|e)\s+etage\b", text)
         if match:
@@ -137,7 +122,7 @@ def text_facts(row):
     return facts
 
 
-def fresh_facts(row):
+def fresh_facts(row, observed_on=None):
     facts = preferences.facts_from_text("\n".join(str(row.get(k) or "") for k in ("title", "text")))
     facts.update(text_facts(row))
     facts.update(preferences.layout_fields(row))
@@ -148,14 +133,14 @@ def fresh_facts(row):
     for _, field, _ in preferences.GARAGE_DIMENSIONS:
         if preferences.valid_measurement(row.get(field)):
             facts[field] = row[field]
-    fields = ("city", "area", "bedrooms", "floor", "garage", "longTerm", "seasonal", "dpe",
+    fields = ("city", "area", "bedrooms", "floor", "garage", "dpe",
               "furnishing", "elevator", "parkingIncluded", "garageExtra", "agency", "agencyName",
               "agencyReference", "reference")
     for field in fields:
         value = row.get(field)
         if value in UNKNOWN:
             continue
-        if field in ("longTerm", "seasonal", "elevator", "parkingIncluded") and type(value) is not bool:
+        if field in ("elevator", "parkingIncluded") and type(value) is not bool:
             continue
         if field in ("area", "bedrooms", "floor", "garageExtra") and not numeric(value):
             continue
@@ -184,6 +169,7 @@ def fresh_facts(row):
     if numeric(listed) and listed > 0:
         basis = row.get("price_basis") or row.get("priceBasis")
         facts.update(listedPrice=listed, priceBasis=basis if basis in ("CC", "HC") else None)
+    facts.update(lease.listing_facts(row, observed_on))
     return facts
 
 
@@ -205,7 +191,8 @@ def assess_listing(row, settings):
         total = round(total + extra, 2) if numeric(extra) and extra >= 0 else None
     prices = dict(price=total, listedPrice=listed, priceBasis=basis)
     layout = preferences.layout_fields(row)
-    match = preferences.evaluate({**row, **layout, **prices}, settings)
+    terms = lease.listing_facts(row)
+    match = preferences.evaluate({**row, **layout, **prices, **terms}, settings)
     budget = match["budget"]
     requirements = match["requirementCount"]
     wanted = len(match["preferences"])
@@ -239,8 +226,9 @@ def assess_listing(row, settings):
     if row.get("verification") == "unavailable":
         status, confidence = "unavailable", "low"
     elif row.get("origin") == "live" and row.get("verification") in ("unverified", "blocked"):
-        status, confidence = "review", "low"
-    return dict(**prices, **layout, match=match, status=status, score=sum(v["points"] for v in details.values()),
+        # A failed refresh cannot turn a previously documented short lease into an annual lead.
+        status, confidence = ("excluded" if match["leaseConflict"] else "review"), "low"
+    return dict(**prices, **layout, **terms, match=match, status=status, score=sum(v["points"] for v in details.values()),
                 scoreDetails=details, scoreWeights={k: v["max"] for k, v in details.items()},
                 scoreBreakdown={k: v["points"] for k, v in details.items()}, scoreMode="profile",
                 confidence=confidence)
@@ -296,11 +284,13 @@ def observation(source, candidate, previous, settings, checked_at):
                firstSeenAt=old.get("firstSeenAt") or checked_at)
     row["aliases"] = sorted((all_urls(old) | all_urls(source) | all_urls(candidate)) - {link})
     if outcome != "active":
-        row["status"] = "unavailable" if outcome == "unavailable" else "review"
-        row["confidence"] = "low"
+        if outcome == "unavailable":
+            row.update(status="unavailable", confidence="low")
+        else:
+            row.update(assess_listing(row, settings))
         row["verificationNote"] = source.get("reason") or "Contrôle non concluant."
         return row
-    facts = fresh_facts(source)
+    facts = fresh_facts(source, observed_on=checked_at[:10])
     row.update(facts, seenAt=checked_at, verificationNote="Fiche publiée. Disponibilité auprès du bailleur à confirmer.")
     row["title"] = source.get("title") or candidate.get("title") or "Annonce de location"
     row["city"] = source.get("city") or candidate.get("city")
@@ -327,7 +317,7 @@ def changed(old, updated, outcome):
     if old.get("status") == "unavailable":
         return True
     for field in ("listedPrice", "priceBasis", "garageExtra", "garage", "area", "bedrooms", "floor",
-                  "parkingIncluded", "furnishing", "elevator", "amenities", "longTerm", "seasonal", "dpe",
+                  "parkingIncluded", "furnishing", "elevator", "amenities", "longTerm", "seasonal", "leasePeriod", "secondaryOnly", "availableFrom", "dpe",
                   "garageLength", "garageWidth", "garageDoorWidth", "rooms", "propertyType"):
         before, after = old.get(field), updated.get(field)
         if field == "floor" and isinstance(before, str):

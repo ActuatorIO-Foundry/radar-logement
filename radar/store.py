@@ -9,7 +9,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from . import __version__, preferences
 from . import localities
-from .sources import CUSTOM_ZONE, city_name, fold, regional_group, town_code, town_label
+from .sources import CUSTOM_ZONE, REGIONAL_GROUPS, city_name, fold, regional_group, town_code, town_label
 
 CATALOGUE_TOWNS_PER_ZONE = 16
 
@@ -76,7 +76,9 @@ def _set_areas(settings, areas):
     previous_groups = {fold(city): group for group, cities in settings['zones'].items() for city in cities}
     zones = {}
     for key, city in towns.items():
-        group = previous_groups.get(key) or regional_group(city) or CUSTOM_ZONE
+        group = previous_groups.get(key)
+        if group is None or group == CUSTOM_ZONE or group in REGIONAL_GROUPS:
+            group = regional_group(city) or group or CUSTOM_ZONE
         zones.setdefault(group, []).append(city)
     settings.update(geoAreas=list(anchors.values()), communes=list(towns.values()), zones=zones)
 
@@ -137,13 +139,18 @@ class Store:
                 db.execute('INSERT INTO meta VALUES (?,?)', ('seed', encode(True)))
             stored = db.execute("SELECT payload FROM meta WHERE key='settings'").fetchone()
             existing = json.loads(stored[0]) if stored else {}
+            migrate_periods = stored is not None and 'leasePeriod' not in existing.get('criteria', {})
             if stored and 'criteria' not in existing:
                 existing['criteria'] = preferences.defaults()
             settings = {**deepcopy(defaults), **existing}
             settings['criteria'] = preferences.validate(settings.get('criteria', preferences.defaults()))
             if 'geoAreas' not in existing:
                 _set_areas(settings, _legacy_areas(settings.get('communes', [])))
+            elif migrate_periods:
+                _set_areas(settings, existing['geoAreas'])
             db.execute("INSERT INTO meta VALUES ('settings',?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (encode(settings),))
+            if migrate_periods:
+                self._refresh_listings(db, settings)
 
     @contextmanager
     def connection(self):
@@ -158,6 +165,14 @@ class Store:
         with self.connection() as db:
             return json.loads(db.execute("SELECT payload FROM meta WHERE key='settings'").fetchone()[0])
 
+    @staticmethod
+    def _refresh_listings(db, settings):
+        for listing_id, payload in db.execute('SELECT id,payload FROM listings').fetchall():
+            row = json.loads(payload)
+            updated = _refresh_profile(row, settings)
+            if updated != row:
+                db.execute('UPDATE listings SET payload=? WHERE id=?', (encode(updated), listing_id))
+
     def update_settings(self, data):
         if not isinstance(data, dict) or set(data) - {'budgetTarget', 'budgetMax', 'communes', 'geoAreas', 'criteria'}:
             raise ValueError('Paramètre de recherche inconnu.')
@@ -167,7 +182,11 @@ class Store:
             if 'criteria' in data:
                 if not isinstance(data['criteria'], dict):
                     raise ValueError('Le profil de critères doit être un objet.')
-                settings['criteria'] = preferences.validate({**settings['criteria'], **data['criteria']})
+                changes = data['criteria']
+                merged = {**settings['criteria'], **changes}
+                if 'longTerm' in changes and 'leasePeriod' not in changes:
+                    merged.pop('leasePeriod', None)
+                settings['criteria'] = preferences.validate(merged)
             if 'geoAreas' in data:
                 _set_areas(settings, data['geoAreas'])
             elif 'communes' in data and data['communes'] != settings.get('communes'):
@@ -181,11 +200,7 @@ class Store:
             if type(target) is not int or type(maximum) is not int or (not 1 <= target <= maximum <= 20000):
                 raise ValueError('Indique deux loyers entiers positifs, avec un plafond au moins égal à la cible.')
             db.execute("UPDATE meta SET payload=? WHERE key='settings'", (encode(settings),))
-            for listing_id, payload in db.execute('SELECT id,payload FROM listings').fetchall():
-                row = json.loads(payload)
-                updated = _refresh_profile(row, settings)
-                if updated != row:
-                    db.execute('UPDATE listings SET payload=? WHERE id=?', (encode(updated), listing_id))
+            self._refresh_listings(db, settings)
             return settings
 
     def listings(self):
@@ -234,6 +249,7 @@ class Store:
         return [url for payload, in reversed(rows) for url in json.loads(payload).get('checkedUrls', [])]
 
     def create_run(self):
+        from math import gcd
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             active = db.execute("SELECT payload FROM runs WHERE status IN ('queued','running')").fetchone()
@@ -247,14 +263,19 @@ class Store:
             next_offsets = {}
             count = 0
             for group, cities in settings['zones'].items():
-                if len(cities) > CATALOGUE_TOWNS_PER_ZONE:
+                if len(cities) > 1:
                     first = offsets.get(group, 0) % len(cities)
                     settings['zones'][group] = (cities[first:] + cities[:first])[:CATALOGUE_TOWNS_PER_ZONE]
-                    next_offsets[group] = (first + CATALOGUE_TOWNS_PER_ZONE) % len(cities)
+                    step = CATALOGUE_TOWNS_PER_ZONE if len(cities) > CATALOGUE_TOWNS_PER_ZONE else 1
+                    # Every town must take the first slot, including groups whose
+                    # size is a multiple of the catalogue batch size.
+                    while gcd(step, len(cities)) != 1:
+                        step += 1
+                    next_offsets[group] = (first + step) % len(cities)
                 count += len(settings['zones'][group])
             db.execute("INSERT OR REPLACE INTO meta VALUES ('catalogueOffsets',?)", (encode(next_offsets),))
             events = []
-            if next_offsets:
+            if count < len(settings['communes']):
                 detail = (f"Catalogues programmés pour {count} des {len(settings['communes'])} communes. "
                           "Les communes suivantes seront programmées aux recherches ultérieures.")
                 events.append(dict(name='Périmètre', status='warning', detail=detail, at=now()))

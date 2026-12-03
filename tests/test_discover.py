@@ -2,12 +2,15 @@
 import json
 import socket
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from radar import discover as crawler
 from radar import public_http
 from radar.public_http import AccessError, Reply, Rules
-from radar.sources import CATALOGUES
+from radar.sources import CATALOGUES, EAST_AGENCIES, is_detail, regional_group
+from radar.seed import default_settings
+from radar.store import Store
 
 
 CAT = CATALOGUES["est"][0]
@@ -72,6 +75,69 @@ class DiscoveryTests(unittest.TestCase):
             found, _ = crawler.discover("Autres communes", ["Rennes"], lambda _: None)
         self.assertEqual({call.args[0] for call in read.call_args_list}, set(pages))
         self.assertEqual([(r["city"], r["url"], r["price_basis"]) for r in found], [("Rennes", studio, "CC")])
+
+    def test_eastern_agencies_and_town_catalogues_follow_profile(self):
+        towns = ["Hyères", "La Crau", "La Farlède", "Pierrefeu-du-Var", "La Londe-les-Maures"]
+        urls = crawler.catalogues("Ancien groupe", towns, property_type="apartment")
+        for url in EAST_AGENCIES:
+            self.assertEqual(urls.count(url), 1)
+        for town, slug in zip(towns, ["hyeres-83400", "la-crau-83260", "la-farlede-83210",
+                                       "pierrefeu-du-var-83390", "la-londe-les-maures-83250"]):
+            self.assertEqual(regional_group(town), "Est")
+            self.assertIn(f"https://www.lesiteimmo.com/louer/appartement/{slug}", urls)
+        self.assertNotIn("https://www.lesiteimmo.com/louer/maison/hyeres-83400", urls)
+        houses = crawler.catalogues("Est", ["Hyères"], property_type="house")
+        self.assertIn("https://www.lesiteimmo.com/louer/maison/hyeres-83400", houses)
+        outside = crawler.catalogues("Est", ["La Garde (INSEE 38177)"])
+        self.assertTrue(set(EAST_AGENCIES).isdisjoint(outside))
+        self.assertFalse(any("83130" in url for url in outside))
+
+    def test_small_zones_take_turns_after_restart_without_partial_scope_warning(self):
+        towns = ["Hyères", "La Crau", "La Farlède"]
+        with TemporaryDirectory() as directory:
+            store = Store(directory, [], default_settings())
+            store.update_settings({"communes": towns})
+            first_towns = []
+            for _ in towns:
+                store = Store(directory, [], default_settings())
+                run = store.create_run()
+                planned = run["settings"]["zones"]["Est"]
+                self.assertEqual(set(planned), set(towns))
+                self.assertFalse(any(event["name"] == "Périmètre" for event in run["events"]))
+                first_towns.append(planned[0])
+                store.recover()
+            self.assertEqual(set(first_towns), set(towns))
+        early = crawler.catalogues("Est", towns, property_type="apartment")[:6]
+        self.assertIn("https://www.lesiteimmo.com/louer/appartement/hyeres-83400", early)
+        self.assertTrue(any("orpi.com" in url and "la-crau" in url for url in early))
+        self.assertTrue(any("century21.fr" in url and "la-farlede" in url for url in early))
+
+    def test_eastern_catalogues_admit_only_residential_detail_paths(self):
+        paths = {
+            "https://www.victoria-immobilier.com/location/1": (
+                "/location/3-la-crau/appartement/123-t2-exemple",
+                "/location/3-la-crau/garage/111-exemple"),
+            "https://www.sudprodimmo.com/location/1": (
+                "/location/21-hyeres/studio/456-studio-exemple",
+                "/vente/21-hyeres/studio/999-exemple"),
+            "https://www.agencedesilesdhyeres.fr/location/1": (
+                "/location/83-var/1-hyeres/1-maison/t5/123-villa/",
+                "/location-saisonniere/83-var/1-hyeres/1-maison/t5/123-villa/"),
+        }
+        for catalogue, (path, other) in paths.items():
+            with self.subTest(catalogue=catalogue):
+                url = crawler.urljoin(catalogue, path)
+                page = crawler.Page(f'<a href="{path}">Voir le bien</a><a href="{other}">Autre</a>')
+                self.assertEqual(crawler.catalogue_links(catalogue, page)[0], [(url, "Voir le bien")])
+                self.assertFalse(is_detail(catalogue))
+                html = "<h1>Appartement à louer</h1><p>Appartement de 50 m² situé au premier étage.</p><p>Loyer CC* / mois 790 €</p>"
+                row = crawler.parse_listing(url, html, communes=("Hyères", "La Crau"))
+                self.assertEqual((row['outcome'], row['price'], row['price_basis']), ('active', 790, 'CC'))
+                self.assertIn(row['city'], ("Hyères", "La Crau"))
+                gone = html.replace("Appartement à louer", "Hyères (83400) DÉJÀ LOUÉ")
+                self.assertEqual(crawler.parse_listing(url, gone)['outcome'], 'unavailable')
+                paused = html.replace("Appartement de 50", "Annonce actuellement en pause. Appartement de 50")
+                self.assertEqual(crawler.parse_listing(url, paused)['outcome'], 'unavailable')
 
     def test_arrondissements_nearby_towns_and_uncertain_locations(self):
         self.assertIsNone(crawler.find_city("Appartement à Lillebonne", ["Lille"]))
