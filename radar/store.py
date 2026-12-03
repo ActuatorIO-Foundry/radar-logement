@@ -210,6 +210,28 @@ class Store:
     def baseline_date(self):
         return _baseline_date(self.listings())
 
+    def clear_search(self):
+        from .followup import saved_followups
+        with self.connection() as db:
+            # Run creation and follow-up writes both acquire this main-database lock.
+            db.execute('BEGIN IMMEDIATE')
+            active = db.execute("SELECT payload FROM runs WHERE status IN ('queued','running')").fetchone()
+            if active:
+                raise AlreadyRunning(json.loads(active[0]))
+            followed = saved_followups(self)
+            discard = []
+            kept = 0
+            for listing_id, payload in db.execute('SELECT id,payload FROM listings'):
+                if json.loads(payload).get('origin') == 'live':
+                    if listing_id in followed:
+                        kept += 1
+                    else:
+                        discard.append((listing_id,))
+            db.executemany('DELETE FROM listings WHERE id=?', discard)
+            cleared_runs = db.execute('DELETE FROM runs').rowcount
+            db.execute("DELETE FROM meta WHERE key='catalogueOffsets'")
+            return dict(clearedListings=len(discard), clearedRuns=cleared_runs, keptFollowed=kept)
+
     def save_listing(self, row):
         from .pipeline import all_urls, normalize_url
         with self.connection() as db:

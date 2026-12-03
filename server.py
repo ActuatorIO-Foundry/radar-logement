@@ -279,6 +279,7 @@ class Handler(BaseHTTPRequestHandler):
                 listings = with_followups(app.store, app.store.listings())
                 return self.reply(200, {
                     'settings': app.store.settings(),
+                    'capabilities': {'clearSearch': True},
                     'baselineDate': app.store.baseline_date(),
                     'listings': listings,
                     'runs': app.store.runs(),
@@ -309,6 +310,11 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.read_body('application/json') or '{}')
             row, created = add_manual(app.store, data)
             return self.reply(201 if created else 200, row)
+        if self.command == 'POST' and path == '/api/search/clear':
+            data = json.loads(self.read_body('application/json') or '{}')
+            if not isinstance(data, dict) or set(data) != {'confirm'} or data['confirm'] is not True:
+                raise ValueError('Confirme explicitement l’effacement de la recherche.')
+            return self.reply(200, app.store.clear_search())
         if (self.command, path) in {('POST', '/api/runs'), ('PUT', '/api/settings')}:
             data = json.loads(self.read_body('application/json') or '{}')
             if not isinstance(data, dict):

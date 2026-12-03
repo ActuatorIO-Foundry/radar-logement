@@ -99,6 +99,45 @@ class ServiceTest(unittest.TestCase):
             self.app.token = ''
             self.assertEqual(self.request('GET', MAC_LAUNCHER_URL)[0], 404)
 
+    def test_clear_search_keeps_profile_and_personal_records_and_is_repeatable(self):
+        from radar.followup import update_followup, with_followups
+        url = '/api/search/clear'
+        settings = self.store.update_settings({'communes': ['Hyères', 'La Crau']})
+        run = self.store.create_run()
+        for key in ('new', 'saved', 'noted', 'dated', 'manual', 'baseline'):
+            origin = key if key in ('manual', 'baseline') else 'live'
+            self.store.save_listing(dict(id=key, origin=origin, verification='active', title='Appartement'))
+        for key, details in (
+            ('saved', {'stage': 'saved'}),
+            ('noted', {'note': 'Demander la largeur du box'}),
+            ('dated', {'visitDate': '2027-01-03'}),
+        ):
+            update_followup(self.store, key, {'stage': 'new', 'note': '', 'visitDate': None, **details})
+        for bad in ({}, {'confirm': False}, {'confirm': 1}, {'confirm': 'true'}, {'confirm': True, 'all': True}):
+            self.assertEqual(self.request('POST', url, bad)[0], 400)
+        self.assertEqual(self.request('GET', url)[0], 404)
+        self.assertEqual(self.request('POST', url, {'confirm': True},
+                                      {'Origin': 'http://example.test'})[0], 403)
+        self.assertEqual(self.request('POST', url, {'confirm': True})[0], 409)
+        self.assertEqual(len(self.store.listings()), 6)
+        self.store.update_run(run['id'], lambda r: r.update(status='completed', checkedUrls=['https://example.test/1']))
+        code, _, result = self.request('POST', url, {'confirm': True})
+        self.assertEqual((code, result), (200, {'clearedListings': 1, 'clearedRuns': 1, 'keptFollowed': 3}))
+        reopened = Store(self.directory, [], default_settings())
+        self.assertEqual(reopened.settings(), settings)
+        self.assertEqual(reopened.runs(), [])
+        self.assertEqual(reopened.recent_checks(), [])
+        self.assertIsNone(reopened.metrics()['lastRun'])
+        rows = {r['id']: r for r in with_followups(reopened, reopened.listings())}
+        self.assertEqual(set(rows), {'saved', 'noted', 'dated', 'manual', 'baseline'})
+        self.assertEqual(rows['noted']['followup']['note'], 'Demander la largeur du box')
+        self.assertEqual(rows['dated']['followup']['visitDate'], '2027-01-03')
+        with reopened.connection() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM meta WHERE key='catalogueOffsets'").fetchone())
+        self.assertEqual(self.request('POST', url, {'confirm': True})[2],
+                         {'clearedListings': 0, 'clearedRuns': 0, 'keptFollowed': 3})
+        self.assertEqual(reopened.create_run()['status'], 'queued')
+
     def test_ui_health_and_filters(self):
         self.assertIn(b'Radar logement', self.request('GET', '/')[2])
         self.assertEqual(self.request('GET', '/app.js')[0], 200)

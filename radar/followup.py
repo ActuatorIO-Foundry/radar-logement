@@ -31,8 +31,8 @@ def _checked(data):
     return {"stage": stage, "note": note, "visitDate": visit_date}
 
 
-def with_followups(store, listings):
-    """Enrich independent copies for the authenticated local UI only."""
+def saved_followups(store):
+    """Return only explicit follow-ups, keeping the private database read-only."""
     saved = {}
     path = (Path(store.directory) / DATABASE).resolve()
     if path.is_file():
@@ -43,6 +43,12 @@ def with_followups(store, listings):
                     "SELECT listing_id, stage, note, visit_date FROM followups"
                 ):
                     saved[listing_id] = {"stage": stage, "note": note, "visitDate": visit_date}
+    return saved
+
+
+def with_followups(store, listings):
+    """Enrich independent copies for the authenticated local UI only."""
+    saved = saved_followups(store)
     return [
         {**row, "followup": saved.get(row["id"], {"stage": "new", "note": "", "visitDate": None})}
         for row in listings
