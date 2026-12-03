@@ -24,12 +24,15 @@ Sous macOS, **Radar.command** ouvre aussi l’application par double-clic. Sous 
 | Votre choix | Paramètres disponibles |
 |---|---|
 | Budget et surface | Budget cible mensuel, plafond exploratoire, surface minimale, nombre minimal de chambres |
-| Logement | Appartement ou maison, nombre minimal et maximal de pièces principales, rez-de-chaussée accepté, étage préféré ou obligatoire, meublé ou vide exigé, vide préféré, location longue durée |
+| Logement | Appartement ou maison, nombre minimal et maximal de pièces principales, rez-de-chaussée accepté, étage préféré ou obligatoire, meublé ou vide exigé, vide préféré |
+| Durée et disponibilité | Location à l’année pour résidence principale, temporaire, saisonnière ou toutes durées. Date limite d’emménagement facultative |
 | Accès et confort | Type de stationnement exigé, ascenseur à partir d’un étage choisi, classe DPE maximale |
 | Garage | Longueur intérieure, largeur intérieure et largeur de passage de la porte, avec un seuil réglable pour chaque mesure |
 | Préférences | Jardin privatif, local à vélos, balcon, terrasse, fibre, lave-vaisselle, réfrigérateur, four, plaques, climatisation, cave, calme déclaré |
 
 La notation explique l’adéquation aux critères. Modifier le profil reclasse aussi les fiches déjà enregistrées. Une cuisine « aménagée » ne suffit pas pour compter un lave-vaisselle. Si vous exigez des dimensions de garage, chaque mesure manquante apparaît comme une question à poser. La pente, le débattement de la portière et l’espace de manœuvre se vérifient en visite.
+
+Pour vous installer plusieurs années, choisissez **À l’année**. Une location proposée uniquement de septembre à juin ou avec un bail mobilité apparaît dans les biens écartés. Si l’agence affiche uniquement un prix mensuel, la durée reste à vérifier. Le logement peut être loué à l’année et se libérer plus tard. Renseignez la date limite d’emménagement seulement si vous avez une échéance.
 
 ## Sources et couverture
 
@@ -38,6 +41,10 @@ Le sélecteur fonctionne hors ligne avec le référentiel français de 2026. Le 
 Les grands périmètres sont explorés par rotation sur plusieurs recherches. Chaque exécution programme jusqu’à 16 communes par groupe pour la découverte des catalogues. Les limites de temps et de lecture des éditeurs peuvent réduire la couverture effective. [Provenance et licence ODbL des données géographiques](radar/data/README.md)
 
 Les sources actives sont déclarées dans [radar/sources.py](radar/sources.py). Des catalogues d’agences locales couvrent notamment le Var. Les connecteurs nationaux utilisent les communes choisies. La lisibilité des pages, les restrictions des éditeurs et les limites de parcours font varier le nombre de résultats. L’ajout manuel reste disponible pour chaque commune.
+
+Autour d’Hyères, les catalogues incluent [Victoria Immobilier](https://www.victoria-immobilier.com/location/1), [l’Agence des Îles d’Hyères](https://www.agencedesilesdhyeres.fr/location/1), [SUD PROD IMMO](https://www.sudprodimmo.com/location/1) et les recherches locales de [LeSiteImmo](https://www.lesiteimmo.com/louer/appartement/la-farlede-83210). Les agences interrogées dépendent des communes choisies.
+
+Pour le parc social ou intermédiaire, consultez aussi [les locations de Var Habitat](https://www.varhabitat.com/annonces/locations/), [la plateforme du logement abordable d’Action Logement](https://logement-actionlogement.fr/welcome) et [les conditions d’accès à AL’in](https://www.actionlogement.fr/guides/trouver-un-logement/faire-sa-demande-de-logement). Ces démarches se font directement auprès des organismes.
 
 Le journal distingue une page publiée, un retrait signalé et une vérification impossible. La disponibilité se confirme auprès du bailleur. Un blocage du site ou une panne DNS peut produire zéro fiche vérifiée. Le radar conserve les diagnostics et les informations déjà enregistrées. Les recherches sont lancées à la demande. Les candidatures et prises de contact restent à votre initiative.
 

@@ -1,5 +1,11 @@
 # Historique des versions
 
+## 1.2.0 · 3 décembre 2026
+
+- Choix de la durée du bail et d’une date limite d’emménagement facultative. Les annonces, la comparaison et l’export indiquent la durée documentée. Les profils existants et les fiches enregistrées sont reclassés à la mise à jour.
+- Recherche étendue autour d’Hyères, de La Crau et de la vallée du Gapeau avec Victoria Immobilier, l’Agence des Îles d’Hyères, SUD PROD IMMO et les catalogues locaux de LeSiteImmo.
+- Sur Mac, le lanceur peut rouvrir le projet avec la version installée lorsqu’une ancienne version de ce même projet occupe le port.
+
 ## 1.1.1 · 1er décembre 2026
 
 - L’interface démarre même si la résolution inverse du nom de la machine est indisponible. Sur macOS, le lanceur vérifie si un processus écoute sur un port local silencieux et attend la libération du port et du verrou de données avant de reprendre une prévisualisation.
