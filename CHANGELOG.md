@@ -1,5 +1,11 @@
 # Historique des versions
 
+## 1.4.1 · 4 décembre 2026
+
+- Le journal affiche les sites en erreur et le motif de chaque échec, pour la recherche entière et pour chaque commune quand l'attribution est établie. Les anciens journaux affichent les seules erreurs encore documentées.
+- Le nombre de fiches bloquées inclut les refus rencontrés pendant la découverte. Les liens restés sans inspection sont décomptés séparément des résultats explicitement vides.
+- Le logo Radar Logement apparaît dans l’onglet du navigateur et dans le champ de recherche des annonces.
+
 ## 1.4.0 · 3 décembre 2026
 
 - Toute la sélection géographique est programmée à chaque recherche. Le journal permet de voir, commune par commune, quels catalogues ont été tentés ou lus et combien de logements ont été vérifiés.

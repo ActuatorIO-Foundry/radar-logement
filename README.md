@@ -52,6 +52,8 @@ Pour le parc social ou intermédiaire, consultez aussi [les locations de Var Hab
 
 Le journal distingue une page publiée, un retrait signalé et une vérification impossible. La disponibilité se confirme auprès du bailleur. Un blocage du site ou une panne DNS peut produire zéro fiche vérifiée. Le radar conserve les diagnostics et les informations déjà enregistrées. Les recherches sont lancées à la demande. Les candidatures et prises de contact restent à votre initiative.
 
+Dans **Journal → Sites en erreur**, ouvrez le compteur pour voir les éditeurs concernés et les motifs. Une même agence peut fournir des résultats et refuser certaines pages. Le tableau par commune distingue les catalogues non tentés, ceux dont l’éditeur annonce zéro résultat et ceux que Radar a lus sans y identifier de lien vers un logement. Le bilan signale aussi les liens de fiches restés sans inspection.
+
 **Leboncoin et SeLoger se consultent manuellement depuis la veille.** Ouvrez le portail, puis utilisez **Ajouter une annonce** pour enregistrer son lien et les informations repérées. Les fiches ainsi ajoutées portent la mention « Saisie personnelle ». [Règles d’accès de Leboncoin](https://www.leboncoin.fr/robots.txt) · [Conditions de SeLoger, article 9](https://www.seloger.com/Conditions_Generales_d_Utilisation.html)
 
 ## Stockage et intégration
