@@ -1,5 +1,11 @@
 # Historique des versions
 
+## 1.5.0 · 4 décembre 2026
+
+- Chaque lancement parcourt tous les catalogues configurés pour le profil, leur pagination reconnue et toutes les fiches repérées dans le périmètre. Les anciennes limites par secteur et par catalogue ont été supprimées. Les annonces déjà connues, y compris celles précédemment signalées retirées, sont recontrôlées.
+- Une adresse partagée par plusieurs secteurs est contrôlée une fois pendant la recherche. Le journal affiche la progression et conserve les liens dont la vérification manuelle reste utile.
+- Les refus robots.txt précisent le chemin, la règle appliquée et la présence éventuelle d’une redirection. Les instructions de temporisation des éditeurs sont respectées.
+
 ## 1.4.1 · 4 décembre 2026
 
 - Le journal affiche les sites en erreur et le motif de chaque échec, pour la recherche entière et pour chaque commune quand l'attribution est établie. Les anciens journaux affichent les seules erreurs encore documentées.
