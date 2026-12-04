@@ -3,6 +3,7 @@ services:
     build: .
     environment:
       RADAR_DATA_DIR: /var/lib/radar
+      RADAR_INTERVAL_HOURS: ${RADAR_INTERVAL_HOURS:-}
       RADAR_TOKEN: ${RADAR_TOKEN:?Définis RADAR_TOKEN avant de démarrer le service}
     ports:
       - "127.0.0.1:${RADAR_PORT:-8766}:8766"

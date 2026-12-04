@@ -415,6 +415,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     from radar.seed import load_baseline, default_settings
     from radar.pipeline import run
+    from radar.scheduler import interval_hours, scheduled_searches
     from radar.discover import discover, inspect_listing
     parser = argparse.ArgumentParser(description="Radar Logement · assistant local de recherche locative")
     parser.add_argument('--version', action='version', version=f'Radar Logement {__version__}')
@@ -422,6 +423,10 @@ def main():
     parser.add_argument('--port', type=int, default=int(os.getenv('RADAR_PORT', '8766')))
     parser.add_argument('--open', action='store_true', help='Ouvrir l’interface dans le navigateur')
     opts = parser.parse_args()
+    try:
+        hours = interval_hours(os.getenv('RADAR_INTERVAL_HOURS'))
+    except ValueError as exc:
+        parser.error(str(exc))
     local = loopback(opts.host)
     token = os.getenv('RADAR_TOKEN', '')
     if not local and len(token) < 24:
@@ -443,7 +448,8 @@ def main():
             if opts.open:
                 webbrowser.open(url)
             try:
-                http.serve_forever()
+                with scheduled_searches(store, app.start, hours):
+                    http.serve_forever()
             except KeyboardInterrupt:
                 pass
 if __name__ == '__main__':
