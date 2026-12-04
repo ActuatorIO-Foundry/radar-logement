@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from . import discover as crawler
 from . import preferences, lease
+from .analysis import assess_listing
 from .coverage import TownCoverage
 from .discover import PRICE_PARSER_VERSION, discover, inspect_listing, needs_price_recheck
 from .identity import normalize_url
@@ -110,6 +111,14 @@ def fresh_facts(row, observed_on=None):
     for _, field, _ in preferences.GARAGE_DIMENSIONS:
         if preferences.valid_measurement(row.get(field)):
             facts[field] = row[field]
+    charges = row.get("charges")
+    if numeric(charges) and charges >= 0:
+        facts["charges"] = charges
+    if row.get("condition") in ("needsWork", "good", "renovated"):
+        facts["condition"] = row["condition"]
+    minutes = row.get("commuteMinutes")
+    if type(minutes) is int and 0 <= minutes <= 1440:
+        facts["commuteMinutes"] = minutes
     fields = ("city", "area", "bedrooms", "floor", "garage", "dpe",
               "furnishing", "elevator", "parkingIncluded", "garageExtra", "agency", "agencyName",
               "agencyReference", "reference")
@@ -134,7 +143,13 @@ def fresh_facts(row, observed_on=None):
     optional = re.search(r"\b(?:garage|box)(?: (?:fermé|privatif|individuel)){0,2} "
                          r"(?:est )?(?:en sus|en supplément|en option|facultatif)\b", original)
     if optional and not re.search(r"\b(?:sans|aucun|aucune|pas de) $", original[:optional.start()]):
-        facts["parkingIncluded"] = False
+        if facts.get("parkingIncluded") is True:
+            # Several parking options or conflicting clauses need clarification.
+            facts.pop("parkingIncluded")
+            optional = None
+        else:
+            facts["parkingIncluded"] = False
+    if optional and facts.get("parkingIncluded") is False:
         if facts.get("garage") in ("unknown", None):
             facts["garage"] = "closed" if "fermé" in optional[0] else "garage"
         # Le prix doit suivre directement la clause du supplément, sans traverser une phrase.
@@ -150,67 +165,6 @@ def fresh_facts(row, observed_on=None):
             facts["priceParserVersion"] = PRICE_PARSER_VERSION
     facts.update(lease.listing_facts(row, observed_on))
     return facts
-
-
-def assess_listing(row, settings):
-    """Résultat reproductible à partir des faits de la fiche et du profil courant."""
-    criteria = preferences.validate(settings.get("criteria", {}))
-    listed = row.get("listedPrice")
-    if not numeric(listed):
-        listed = row.get("price")
-        # Les anciens suivis live ne distinguaient pas toujours le prix affiché du total avec garage.
-        extra = row.get("garageExtra")
-        if (row.get("origin") == "live" and row.get("scoreMode") != "profile" and row.get("parkingIncluded") is False
-                and numeric(listed) and numeric(extra) and 0 <= extra < listed):
-            listed = round(listed - extra, 2)
-    basis = row.get("priceBasis") or row.get("price_basis")
-    total = listed if numeric(listed) and listed > 0 and basis == "CC" else None
-    if total is not None and preferences.parking_required(criteria) and row.get("parkingIncluded") is False:
-        extra = row.get("garageExtra")
-        total = round(total + extra, 2) if numeric(extra) and extra >= 0 else None
-    prices = dict(price=total, listedPrice=listed, priceBasis=basis)
-    layout = preferences.layout_fields(row)
-    terms = lease.listing_facts(row)
-    match = preferences.evaluate({**row, **layout, **prices, **terms}, settings)
-    budget = match["budget"]
-    requirements = match["requirementCount"]
-    wanted = len(match["preferences"])
-    preference_weight = 15 if wanted else 0
-    budget_weight = 30 if requirements else 100 - preference_weight
-    details = {}
-    def give(key, points, maximum, evidence):
-        details[key] = dict(points=points, max=maximum, evidence=evidence)
-
-    target = settings.get("budgetTarget")
-    limit = settings.get("budgetMax")
-    budget_points = 0
-    if budget["result"] is True:
-        budget_points = budget_weight
-        if numeric(target) and numeric(limit) and limit > target and total > target:
-            # Du budget cible au plafond, la composante décroît jusqu'à la moitié.
-            budget_points = round(budget_weight * (1 - 0.5 * (total - target) / (limit - target)))
-    give("budget", budget_points, budget_weight, budget["label"])
-    if requirements:
-        weight = 100 - budget_weight - preference_weight
-        hits = len(match["matched"]) - int(budget["result"] is True)
-        give("requirements", round(weight * hits / requirements), weight,
-             f"{hits} exigence(s) documentée(s) sur {requirements}, hors budget.")
-    if wanted:
-        hits = match["preferenceHits"]
-        give("preferences", round(preference_weight * hits / wanted), preference_weight,
-             f"{hits} préférence(s) documentée(s) sur {wanted}.")
-    coverage = (len(match["matched"]) + len(match["conflicts"]) + match["preferenceKnown"]) / (1 + requirements + wanted)
-    confidence = "high" if coverage == 1 else "medium" if coverage >= 0.5 else "low"
-    status = match["status"]
-    if row.get("verification") == "unavailable":
-        status, confidence = "unavailable", "low"
-    elif row.get("origin") == "live" and row.get("verification") in ("unverified", "blocked"):
-        # A failed refresh cannot turn a previously documented short lease into an annual lead.
-        status, confidence = ("excluded" if match["leaseConflict"] else "review"), "low"
-    return dict(**prices, **layout, **terms, match=match, status=status, score=sum(v["points"] for v in details.values()),
-                scoreDetails=details, scoreWeights={k: v["max"] for k, v in details.items()},
-                scoreBreakdown={k: v["points"] for k, v in details.items()}, scoreMode="profile",
-                confidence=confidence)
 
 
 def latest_index(known):
@@ -269,7 +223,7 @@ def observation(source, candidate, previous, settings, checked_at):
             row.update(assess_listing(row, settings))
         row["verificationNote"] = source.get("reason") or "Contrôle non concluant."
         return row
-    facts = fresh_facts(source, observed_on=checked_at[:10])
+    facts = source["_parsedFacts"] if "_parsedFacts" in source else fresh_facts(source, observed_on=checked_at[:10])
     row.update(facts, seenAt=checked_at, verificationNote="Fiche publiée. Disponibilité auprès du bailleur à confirmer.")
     row["title"] = source.get("title") or candidate.get("title") or "Annonce de location"
     row["city"] = source.get("city") or candidate.get("city")
@@ -283,9 +237,12 @@ def observation(source, candidate, previous, settings, checked_at):
     row.update(assess_listing(row, settings))
     row["notes"] = " · ".join(row["match"]["conflicts"] + row["match"]["missing"])
     row["notesMode"] = "automated"
-    if (numeric(old.get("price")) and numeric(row.get("price")) and old["price"] != row["price"]
+    previous_quote = old.get("listedPrice", old.get("price"))
+    basis = row.get("priceBasis")
+    if (basis in ("CC", "HC") and basis == old.get("priceBasis") and numeric(previous_quote)
+            and numeric(row.get("listedPrice")) and previous_quote != row["listedPrice"]
             and not needs_price_recheck(old)):
-        row["previousPrice"] = old["price"]
+        row["previousPrice"] = previous_quote
     return row
 
 
@@ -298,7 +255,7 @@ def changed(old, updated, outcome):
         return True
     for field in ("listedPrice", "priceBasis", "garageExtra", "garage", "area", "bedrooms", "floor",
                   "parkingIncluded", "furnishing", "elevator", "amenities", "longTerm", "seasonal", "leasePeriod", "secondaryOnly", "availableFrom", "dpe",
-                  "garageLength", "garageWidth", "garageDoorWidth", "rooms", "propertyType"):
+                  "garageLength", "garageWidth", "garageDoorWidth", "rooms", "propertyType", "charges", "condition", "commuteMinutes"):
         before, after = old.get(field), updated.get(field)
         if field == "floor" and isinstance(before, str):
             match = re.fullmatch(r"(\d+)(?:er|e|eme)?(?:/\d+)?", fold(before).replace(" ", "/"))

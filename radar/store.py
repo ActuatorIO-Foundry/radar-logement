@@ -8,12 +8,12 @@ from copy import deepcopy
 from datetime import date, datetime, timezone
 from pathlib import Path
 from . import __version__, preferences
-from . import localities
+from . import history, localities
 from .historical_errors import annotate_historical_errors
 from .sources import CUSTOM_ZONE, REGIONAL_GROUPS, city_name, fold, regional_group, town_code, town_label
 
 
-PROFILE_SCORING_VERSION = 2
+PROFILE_SCORING_VERSION = 3
 
 
 def now():
@@ -61,7 +61,7 @@ def _set_areas(settings, areas):
             continue
         anchor = {'name': name, 'radiusKm': radius}
         if place:
-            anchor.update({k: place[k] for k in ('code', 'name', 'department', 'postcodes')})
+            anchor.update({k: place[k] for k in ('code', 'name', 'department', 'postcodes', 'lat', 'lon')})
         anchors[key] = anchor
     resolved_names = {fold(item['name']) for item in anchors.values() if 'code' in item}
     for name in resolved_names:
@@ -141,10 +141,15 @@ class Store:
                 CREATE TABLE IF NOT EXISTS listings(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS manual_listing_candidates ON listings(id)
                     WHERE instr(payload, '"manual"') > 0;
+                CREATE TABLE IF NOT EXISTS listing_photos(
+                    listing_id TEXT PRIMARY KEY REFERENCES listings(id) ON DELETE CASCADE,
+                    jpeg BLOB NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL);
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs((1))
                     WHERE status IN ('queued','running');
             """)
+            history.create_schema(db)
             db.execute('BEGIN IMMEDIATE')
             if not db.execute("SELECT 1 FROM meta WHERE key='seed'").fetchone():
                 db.executemany('INSERT OR IGNORE INTO listings VALUES (?,?)', [(r['id'], encode(r)) for r in baseline])
@@ -159,7 +164,7 @@ class Store:
             settings['criteria'] = preferences.validate(settings.get('criteria', preferences.defaults()))
             if 'geoAreas' not in existing:
                 _set_areas(settings, _legacy_areas(settings.get('communes', [])))
-            elif migrate_periods:
+            elif migrate_periods or any('code' in area and 'lat' not in area for area in existing['geoAreas']):
                 _set_areas(settings, existing['geoAreas'])
             db.execute("INSERT INTO meta VALUES ('settings',?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (encode(settings),))
             scored_with = db.execute("SELECT payload FROM meta WHERE key='profileScoringVersion'").fetchone()
@@ -170,10 +175,18 @@ class Store:
                 db.execute("INSERT INTO meta VALUES ('profileScoringVersion',?) "
                            "ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (encode(PROFILE_SCORING_VERSION),))
 
+            if not db.execute("SELECT 1 FROM meta WHERE key='listingHistoryVersion'").fetchone():
+                for (payload,) in db.execute("SELECT payload FROM listings"):
+                    row = json.loads(payload)
+                    observed_at = row.get('checkedAt') or row.get('addedAt') or row.get('seenAt') or row.get('firstSeenAt')
+                    history.record(db, row, observed_at, imported=True)
+                db.execute("INSERT INTO meta VALUES('listingHistoryVersion','1')")
+
     @contextmanager
     def connection(self):
         db = sqlite3.connect(self.path, timeout=15)
         try:
+            db.execute('PRAGMA foreign_keys=ON')
             with db:
                 yield db
         finally:
@@ -228,6 +241,13 @@ class Store:
             self._refresh_listings(db, settings)
             return settings
 
+    def listing(self, listing_id: str) -> dict:
+        with self.connection() as db:
+            row = db.execute('SELECT payload FROM listings WHERE id=?', (listing_id,)).fetchone()
+            if row is None:
+                raise KeyError(listing_id)
+            return json.loads(row[0])
+
     def listings(self):
         with self.connection() as db:
             return [json.loads(v) for v, in db.execute('SELECT payload FROM listings ORDER BY rowid')]
@@ -258,23 +278,55 @@ class Store:
             return dict(clearedListings=len(discard), clearedRuns=cleared_runs, keptFollowed=kept)
 
     def save_listing(self, row):
-        from .pipeline import all_urls, normalize_url
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
-            if row.get('origin') == 'live':
-                keys = {normalize_url(url) for url in all_urls(row)}
-                if keys:
-                    # The partial index also supports SQLite builds without JSON1.
-                    # The token may occur in another field, so verify the decoded origin.
-                    for (payload,) in db.execute("""SELECT payload FROM listings WHERE instr(payload, '"manual"') > 0"""):
-                        other = json.loads(payload)
-                        if other.get('origin') == 'manual' and any(normalize_url(url) in keys for url in all_urls(other)):
-                            return False
-            # A user may update the profile while a search is reading a publisher.
-            settings = json.loads(db.execute("SELECT payload FROM meta WHERE key='settings'").fetchone()[0])
-            updated = _refresh_profile(row, settings)
-            db.execute('INSERT INTO listings VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (updated['id'], encode(updated)))
-            return True
+            return self.save_listing_in(db, row)
+
+    def save_listing_in(self, db: sqlite3.Connection, row: dict) -> bool:
+        from .pipeline import all_urls, normalize_url
+        if row.get('origin') == 'live':
+            keys = {normalize_url(url) for url in all_urls(row)}
+            if keys:
+                # The partial index also supports SQLite builds without JSON1.
+                # The token may occur in another field, so verify the decoded origin.
+                for (payload,) in db.execute("""SELECT payload FROM listings WHERE instr(payload, '"manual"') > 0"""):
+                    other = json.loads(payload)
+                    if other.get('origin') == 'manual' and any(normalize_url(url) in keys for url in all_urls(other)):
+                        return False
+        # A user may update the profile while a search is reading a publisher.
+        settings = json.loads(db.execute("SELECT payload FROM meta WHERE key='settings'").fetchone()[0])
+        updated = _refresh_profile(row, settings)
+        if row.get('origin') in ('live', 'manual') and 'lastChange' not in updated:
+            previous = db.execute('SELECT payload FROM listings WHERE id=?', (row['id'],)).fetchone()
+            change = json.loads(previous[0]).get('lastChange') if previous else None
+            if change:
+                updated = {**updated, 'lastChange': change}
+        db.execute('INSERT INTO listings VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (updated['id'], encode(updated)))
+        if row.get("origin") in ("live", "manual"):
+            self.record_listing(db, updated)
+        return True
+
+    @staticmethod
+    def record_listing(db, row):
+        at = row.get("checkedAt") or row.get("addedAt") or now()
+        change = history.record(db, row, at)
+        if change:
+            row["lastChange"] = change
+            db.execute("UPDATE listings SET payload=? WHERE id=?", (encode(row), row["id"]))
+
+    def listing_photo(self, listing_id: str) -> bytes:
+        with self.connection() as db:
+            row = db.execute("SELECT jpeg FROM listing_photos WHERE listing_id=?", (listing_id,)).fetchone()
+            if not row:
+                raise KeyError(listing_id)
+            return row[0]
+
+    def listing_history(self, listing_id: str) -> list[dict]:
+        with self.connection() as db:
+            if not db.execute("SELECT 1 FROM listings WHERE id=?", (listing_id,)).fetchone():
+                raise KeyError(listing_id)
+            events = db.execute("SELECT payload FROM listing_history WHERE listing_id=? ORDER BY seq DESC", (listing_id,))
+            return [json.loads(payload) for payload, in events]
 
     def _public_run(self, payload):
         item = json.loads(payload)

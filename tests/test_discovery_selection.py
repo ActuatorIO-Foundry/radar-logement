@@ -89,7 +89,7 @@ class DiscoverySelectionTests(unittest.TestCase):
         criteria = {"parking": "space", "minGarageLength": 5.2, "minGarageWidth": 2.7,
                     "minBedrooms": 2, "groundFloor": "allow", "leasePeriod": "any"}
         profile = {"budgetMax": 950, "budgetTarget": 750, "criteria": criteria}
-        row = {"price": 745, "priceBasis": "CC", "garage": "space", "bedrooms": 2}
+        row = {"price": 745, "priceBasis": "CC", "garage": "space", "parkingIncluded": True, "bedrooms": 2}
         self.assertEqual(assess_listing(row, profile)["status"], "candidate")
         self.assertEqual(assess_listing(dict(row, garage="none"), profile)["status"], "excluded")
         self.assertEqual(assess_listing(dict(row, garage="closed"), profile)["status"], "review")
@@ -116,7 +116,7 @@ class DiscoverySelectionTests(unittest.TestCase):
                 "minBedrooms": 2, "groundFloor": "allow", "leasePeriod": "any"}})
             row = {"origin": "live", "verification": "active", "id": "test-location", "city": "Toulon",
                    "url": "https://agence.example/location/2", "listedPrice": 720, "priceBasis": "CC",
-                   "garage": "space", "bedrooms": 2, "notes": "Visite vendredi", "status": "excluded"}
+                   "garage": "space", "parkingIncluded": True, "bedrooms": 2, "notes": "Visite vendredi", "status": "excluded"}
             run = store.create_run()
             store.recover()
             history = store.get_run(run["id"])

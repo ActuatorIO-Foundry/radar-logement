@@ -7,6 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from . import pipeline
+from .photos import read_photo
 from .lease import PERIOD_LABELS, iso_day
 from .preferences import AMENITY_LABELS, PROPERTY_TYPES
 from .sources import city_name
@@ -16,7 +17,7 @@ GARAGE_MEASURES = {"garageLength": "la longueur intérieure du garage",
                   "garageWidth": "la largeur intérieure du garage",
                   "garageDoorWidth": "la largeur utile de la porte du garage"}
 FIELDS = {"title", "city", "url", "price", "priceBasis", "area", "bedrooms", "floor", "propertyType", "rooms", "amenities",
-          "garage", "lease", "availableFrom", "text", "dpe", "furnishing", "elevator", *GARAGE_MEASURES}
+          "photoData", "photoAuthorized", "garage", "charges", "parkingIncluded", "garageExtra", "commuteMinutes", "condition", "lease", "availableFrom", "text", "dpe", "furnishing", "elevator", *GARAGE_MEASURES}
 
 
 def _text(payload, key, label, maximum, required=False):
@@ -101,13 +102,25 @@ def _listing(payload):
     available = payload.get("availableFrom")
     if available is not None and not iso_day(available):
         raise ValueError("Indique une date de disponibilité valide au format AAAA-MM-JJ.")
+    parking_included = payload.get("parkingIncluded")
+    if parking_included is not None and type(parking_included) is not bool:
+        raise ValueError("Indique si le stationnement est compris dans le loyer.")
+    extra = _number(payload, "garageExtra", "le supplément de stationnement", minimum=0)
+    if parking_included is True and extra:
+        raise ValueError("Un stationnement inclus ne peut pas avoir de supplément.")
+    charges = _number(payload, "charges", "les charges mensuelles", minimum=0)
+    if charges is not None and basis == "CC" and charges > price:
+        raise ValueError("Les charges ne peuvent pas dépasser le loyer charges comprises.")
     date = now()
     row = {
         "id": "manual-" + hashlib.sha256(pipeline.normalize_url(url).encode()).hexdigest()[:24],
         "url": url, "source": host, "city": city, "title": title, "origin": "manual",
         "verification": "manual", "verificationNote": "Saisie personnelle. Publication et disponibilité à confirmer.",
         "firstSeenAt": date, "addedAt": date, "notes": text, "listedPrice": price,
-        "price": price if basis == "CC" else None, "priceBasis": basis,
+        "price": price if basis == "CC" else None, "priceBasis": basis, "charges": charges,
+        "condition": _choice(payload, "condition", ("needsWork", "good", "renovated")),
+        "commuteMinutes": _number(payload, "commuteMinutes", "le trajet", minimum=0, maximum=1440, integer=True),
+        "parkingIncluded": parking_included, "garageExtra": extra,
         "propertyType": _choice(payload, "propertyType", PROPERTY_TYPES),
         "rooms": _number(payload, "rooms", "les pièces principales", minimum=1, maximum=100, integer=True),
         "amenities": amenities,
@@ -127,6 +140,7 @@ def _listing(payload):
 def add_manual(store, payload):
     """Return (listing, created); keep existing listings, aliases and visit notes intact."""
     row = _listing(payload)
+    photo = read_photo(payload)
     key = pipeline.normalize_url(row["url"])
     with store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -141,5 +155,10 @@ def add_manual(store, payload):
             return duplicate, False
         settings = json.loads(db.execute("SELECT payload FROM meta WHERE key='settings'").fetchone()[0])
         row.update(pipeline.assess_listing(row, settings))
+        if photo is not None:
+            row["photoUrl"] = "/api/listings/" + row["id"] + "/photo"
         db.execute("INSERT INTO listings(id, payload) VALUES(?, ?)", (row["id"], encode(row)))
+        if photo is not None:
+            db.execute("INSERT INTO listing_photos(listing_id,jpeg) VALUES(?,?)", (row["id"], photo))
+        store.record_listing(db, row)
         return row, True

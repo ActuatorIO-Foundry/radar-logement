@@ -22,6 +22,7 @@ GARAGE_DIMENSIONS = (
     ("minGarageWidth", "garageWidth", "Largeur intérieure du garage"),
     ("minGarageDoorWidth", "garageDoorWidth", "Largeur de passage de la porte du garage"),
 )
+CONDITIONS = {"needsWork": "Travaux à prévoir", "good": "Bon état", "renovated": "Rénové / neuf"}
 PARKING = {"space": "place de stationnement", "garage": "garage", "closed": "box fermé"}
 
 
@@ -30,7 +31,8 @@ def defaults():
     return dict(propertyType="any", minRooms=None, maxRooms=None,
                 minBedrooms=2, minArea=None, groundFloor="exclude", furnishing="any",
                 parking="any", minGarageLength=None, minGarageWidth=None, minGarageDoorWidth=None,
-                maxDpe=None, elevatorFromFloor=None, amenities=[], longTerm=True, leasePeriod="annual", moveInBy=None)
+                maxDpe=None, elevatorFromFloor=None, amenities=[], monthlyAid=None, monthlyTravel=None,
+                requiredAmenities=[], studentHousing=False, maxCommuteMinutes=None, condition="any", rankingWeights=None, longTerm=True, leasePeriod="annual", moveInBy=None)
 
 
 def validate(criteria):
@@ -77,10 +79,28 @@ def validate(criteria):
     result["longTerm"] = result["leasePeriod"] == "annual"
     if result["moveInBy"] is not None and not iso_day(result["moveInBy"]):
         raise ValueError("Indique une date limite d’entrée valide au format AAAA-MM-JJ.")
-    amenities = result["amenities"]
-    if not isinstance(amenities, list) or any(not isinstance(a, str) or a not in AMENITY_LABELS for a in amenities):
-        raise ValueError("La liste des équipements contient une valeur inconnue.")
-    result["amenities"] = list(dict.fromkeys(amenities))
+    for key in ("monthlyAid", "monthlyTravel"):
+        value = result[key]
+        if value is not None and (type(value) not in (int, float) or not 0 <= value <= 1_000_000):
+            raise ValueError("Indique un montant mensuel positif ou nul, ou laisse le champ vide.")
+    for field in ("amenities", "requiredAmenities"):
+        amenities = result[field]
+        if not isinstance(amenities, list) or any(not isinstance(a, str) or a not in AMENITY_LABELS for a in amenities):
+            raise ValueError("La liste des équipements contient une valeur inconnue.")
+        result[field] = list(dict.fromkeys(amenities))
+    if result["condition"] not in ("any", "good", "renovated"):
+        raise ValueError("État minimal du bien inconnu.")
+    minutes = result["maxCommuteMinutes"]
+    if minutes is not None and (type(minutes) is not int or not 1 <= minutes <= 1440):
+        raise ValueError("Indique un trajet maximal entre 1 et 1 440 minutes.")
+    if type(result["studentHousing"]) is not bool:
+        raise ValueError("Le choix des logements étudiants doit être vrai ou faux.")
+    weights = result["rankingWeights"]
+    if weights is not None and (not isinstance(weights, dict)
+                                or set(weights) != {"budget", "requirements", "preferences"}
+                                or any(type(v) is not int or not 0 <= v <= 100 for v in weights.values())
+                                or weights["budget"] < 1 or sum(weights.values()) != 100):
+        raise ValueError("Les trois pondérations doivent totaliser 100, avec au moins 1 point pour le budget.")
     return result
 
 
@@ -200,6 +220,23 @@ def facts_from_text(text):
         return facts
     normalized = _normalized(text)
     facts.update(_measurements(normalized))
+    if re.search(r"(?:^|[;.!\n])\s*(?:le |la |un |une )?(?:garage|box|parking|place de stationnement)"
+                 r"(?: ferme| privatif| prive)? (?:est )?(?:inclus[e]?|compris[e]?) dans le loyer"
+                 r"\s*(?=$|[;.!\n])", normalized):
+        facts["parkingIncluded"] = True
+    charges = {float(m[1].replace(",", ".")) for m in re.finditer(
+        r"(?:^|[;.!\n])\s*(?:charges mensuelles|provisions? mensuelles? (?:sur|pour) charges)"
+        r"\s*[:=]\s*(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:€|euros?)\s*(?=$|[;.!\n])", normalized)}
+    if len(charges) == 1:
+        facts["charges"] = charges.pop()
+    labels = {"bon etat": "good", "neuf": "renovated", "renove": "renovated", "a renover": "needsWork",
+              "travaux a prevoir": "needsWork"}
+    conditions = {labels[m[1]] for m in re.finditer(
+        r"(?:^|[;.!\n])\s*etat (?:du (?:bien|logement)|de l appartement|de la maison)\s*[:=]\s*"
+        r"(bon etat|neuf|renove|a renover|travaux a prevoir)\s*(?=$|[;.!\n])", normalized)}
+    if len(conditions) == 1:
+        facts["condition"] = conditions.pop()
+
     # Aucune assimilation automatique entre une cuisine équipée et les appareils présents.
     clauses = re.findall(r"[^;.?!\n]+[?]?", normalized)
     clauses = [part.strip() for clause in clauses for part in re.split(r"\b(?:mais|cependant|en revanche)\b", clause)]
@@ -275,12 +312,14 @@ def evaluate(fresh_listing, settings):
     basis = row.get("priceBasis") or row.get("price_basis")
     budget_note = f"Budget maximal de {limit:g} € CC" if _number(limit) else "Loyer charges comprises"
     quoted = row.get("listedPrice")
-    if _number(limit) and _number(quoted) and quoted > limit and basis in ("CC", "HC"):
+    housing = row.get("monthlyCost", {}).get("housing")
+    if _number(limit) and _number(housing) and housing > limit:
+        budget = require(False, budget_note, f"loyer de {housing:g} € CC déjà supérieur au plafond")
+    elif _number(limit) and _number(quoted) and quoted > limit and basis in ("CC", "HC"):
         budget = require(False, budget_note, f"loyer affiché de {quoted:g} € {basis} déjà supérieur au plafond")
-    elif basis != "CC" or not _number(price) or price <= 0:
-        surcharge = (basis == "CC" and parking_required(criteria) and row.get("parkingIncluded") is False
-                     and not _number(row.get("garageExtra")))
-        budget = require(None, budget_note, "supplément du stationnement à chiffrer" if surcharge else "total mensuel à confirmer")
+    elif basis not in ("CC", "HC") or not _number(price) or price <= 0:
+        surcharge = _number(housing) and parking_required(criteria) and row.get("monthlyCost", {}).get("parking") is None
+        budget = require(None, budget_note, "inclusion ou supplément du stationnement à confirmer" if surcharge else "total mensuel à confirmer")
     elif _number(limit) and price > limit:
         budget = require(False, budget_note, f"{price:g} € CC")
     else:
@@ -397,7 +436,23 @@ def evaluate(fresh_listing, settings):
                 "Entrée au plus tard le " + criteria["moveInBy"],
                 "disponible à partir du " + available if available else "date d’entrée à confirmer")
     amenities = row.get("amenities")
+    commute_limit = criteria["maxCommuteMinutes"]
+    if commute_limit is not None:
+        minutes = row.get("commuteMinutes")
+        known_duration = type(minutes) is int and 0 <= minutes <= 1440
+        require(minutes <= commute_limit if known_duration else None, f"Trajet maximal de {commute_limit} min",
+                f"{minutes} min déclarées" if known_duration else "durée à confirmer")
+    condition = criteria["condition"]
+    if condition != "any":
+        actual = row.get("condition")
+        satisfies = actual == "renovated" or (condition == "good" and actual == "good")
+        require(satisfies if isinstance(actual, str) and actual in CONDITIONS else None,
+                "État minimal · " + CONDITIONS[condition], CONDITIONS.get(actual, "état à confirmer"))
+    for key in criteria["requiredAmenities"]:
+        require(amenities.get(key) if isinstance(amenities, dict) else None, AMENITY_LABELS[key])
     for key in criteria["amenities"]:
+        if key in criteria["requiredAmenities"]:
+            continue
         prefer(amenities.get(key) if isinstance(amenities, dict) else None, AMENITY_LABELS[key])
     status = "excluded" if conflicts else "review" if missing else "candidate"
     return dict(status=status, matched=matched, missing=missing, conflicts=conflicts,

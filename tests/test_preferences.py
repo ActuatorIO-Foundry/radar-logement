@@ -7,7 +7,7 @@ from radar.preferences import defaults, facts_from_text, validate
 class PreferencesTests(unittest.TestCase):
     def setUp(self):
         self.home = dict(price=900, priceBasis="CC", area=48, bedrooms=2, floor=2,
-                         longTerm=True, garage="garage", furnishing="unfurnished",
+                         longTerm=True, garage="garage", parkingIncluded=True, furnishing="unfurnished",
                          amenities={"balcony": True, "fiber": False}, dpe="C")
         self.profile = dict(budgetTarget=950, budgetMax=1000)
 

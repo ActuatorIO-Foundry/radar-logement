@@ -76,9 +76,9 @@ class TestRentalPipeline(unittest.TestCase):
 
     def test_fresh_inspection_records_and_then_rechecks_garage_measurements(self):
         profile = dict(SETTINGS, criteria={"minGarageWidth":2.7})
-        _, first = probe(result=dict(FULL, garageWidth=2.75), settings=profile)
+        _, first = probe(result=dict(FULL, garageWidth=2.75, parkingIncluded=True), settings=profile)
         self.assertEqual((first[0]["status"], first[0]["garageWidth"]), ("candidate", 2.75))
-        next_run, refreshed = probe(first, result=dict(FULL, text=FULL["text"] + " Garage de 15 m²."), settings=profile)
+        next_run, refreshed = probe(first, result=dict(FULL, parkingIncluded=True, text=FULL["text"] + " Garage de 15 m²."), settings=profile)
         self.assertEqual((next_run["changed"], refreshed[0]["status"]), (1, "review"))
         self.assertNotIn("garageWidth", refreshed[0])
 
