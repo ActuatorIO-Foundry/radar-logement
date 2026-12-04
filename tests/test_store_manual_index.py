@@ -4,6 +4,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,7 +15,7 @@ from radar.store import Store, encode
 class ManualIndexTests(unittest.TestCase):
     def test_existing_rows_are_indexed_and_a_live_save_skips_decoding_the_stock(self):
         with tempfile.TemporaryDirectory() as directory:
-            with sqlite3.connect(Path(directory) / "radar.sqlite3") as legacy:
+            with closing(sqlite3.connect(Path(directory) / "radar.sqlite3")) as legacy, legacy:
                 legacy.execute("CREATE TABLE listings(id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
                 bulk = [(str(i), encode({"id": str(i), "origin": "live"})) for i in range(900)]
                 manual = {"id": "legacy", "origin": "manual", "aliases": ["https://example.fr/logement-a"]}

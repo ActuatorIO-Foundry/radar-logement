@@ -100,9 +100,18 @@ class FullSearchTest(unittest.TestCase):
                             patch.object(public_http, 'access_for', return_value=fixture_policy):
                         status, receipt = request_json(server.server_port, 'POST', '/api/runs', '{}')
                         self.assertEqual(status, 202)
-                        deadline = time.monotonic() + 90
+                        # The durable queue writes every outcome to disk. Detect a stalled
+                        # search without imposing the same disk speed on every runner.
+                        previous_requests = 0
+                        last_progress = time.monotonic()
                         while not store.get_run(receipt['id'])['finishedAt']:
-                            self.assertLess(time.monotonic(), deadline, 'Search did not finish')
+                            with lock:
+                                distinct_requests = len(calls)
+                            if distinct_requests > previous_requests:
+                                previous_requests = distinct_requests
+                                last_progress = time.monotonic()
+                            self.assertLess(time.monotonic() - last_progress, 90,
+                                            f'Search stalled after {distinct_requests} distinct requests')
                             time.sleep(.1)
                         status, result = request_json(server.server_port, 'GET', '/api/runs/' + receipt['id'])
                         self.assertEqual(status, 200)
