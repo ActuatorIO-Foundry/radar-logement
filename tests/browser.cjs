@@ -59,7 +59,7 @@ async function journey(browser, url) {
   await dialog.locator('[name=priceBasis]').selectOption('CC');
   await dialog.locator('[name=lease]').selectOption('annual');
   await dialog.getByRole('button', {name: 'Enregistrer l’annonce'}).click();
-  const row = page.getByRole('button', {name: 'Appartement témoin à Rennes'});
+  const row = page.getByRole('button', {name: 'Appartement témoin à Rennes', exact: true});
   await row.click();
   const detail = page.locator('#detail-dialog');
   await detail.getByLabel('Étape').selectOption('visit');
