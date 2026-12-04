@@ -32,6 +32,8 @@ from radar.store import AlreadyRunning, Store, encode, now
 ROOT = Path(__file__).resolve().parent
 MAC_LAUNCHER_URL = '/api/recovery/macos.zip'
 LOG = logging.getLogger('logement-radar')
+REQUEST_LIMIT = 32 * 1024
+MANUAL_IMPORT_LIMIT = 256 * 1024
 LOGIN = '<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Accès au Radar logement</title><link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48"><link rel="icon" href="/radar.svg" type="image/svg+xml" sizes="any"><link rel="stylesheet" href="/login.css"><main><h1>Radar logement</h1><p>Saisis le jeton configuré sur le service pour ouvrir ton espace de recherche.</p><form method="post" action="/session"><label>Jeton d’accès <input type="password" name="token" required autofocus autocomplete="current-password"></label><button>Ouvrir le radar</button></form></main></html>'
 LOGIN_STYLE = 'body{font:17px/1.5 system-ui;color:#192f30;background:#f8f6f0}main{max-width:28rem;margin:14vh auto;padding:2rem}input,button{box-sizing:border-box;display:block;font:inherit;width:100%;margin:1rem 0;padding:.65rem}button{background:#154c44;color:white;border:0;border-radius:6px;cursor:pointer}'
 
@@ -212,6 +214,7 @@ class RadarHTTPServer(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = f"Radar/{__version__}"
+    timeout = 30
 
     def __init__(self, *args, app=None, **kwargs):
         self.app = app
@@ -239,12 +242,16 @@ class Handler(BaseHTTPRequestHandler):
     def gate(self):
         host = self.headers.get('Host', '')
         parsed = urlsplit('//' + host)
+        if (len(self.headers.get_all('Host') or []) != 1 or not parsed.hostname
+                or parsed.username is not None or parsed.path or parsed.query or parsed.fragment):
+            raise ValueError('En-tête Host incorrect.')
         if self.app.local and (not loopback(parsed.hostname or '')):
             self.reply(403, {'error': 'Utilise l’adresse locale du service.'})
             return False
         if self.command in ('POST', 'PUT'):
-            origin = self.headers.get('Origin')
-            if origin and urlsplit(origin).netloc.casefold() != host.casefold():
+            origins = self.headers.get_all('Origin') or []
+            protocol = 'https' if self.headers.get('X-Forwarded-Proto') == 'https' else 'http'
+            if origins and (len(origins) != 1 or origins[0].casefold() != f'{protocol}://{host.casefold()}'):
                 self.reply(403, {'error': 'Origine de la requête non autorisée.'})
                 return False
             if self.headers.get('Sec-Fetch-Site') == 'cross-site':
@@ -252,13 +259,39 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def read_body(self, mime):
-        size = int(self.headers.get('Content-Length', '0'))
-        if size < 0 or size > 32768 or self.headers.get('Transfer-Encoding'):
+    def read_body(self, mime, limit=REQUEST_LIMIT):
+        sizes = self.headers.get_all('Content-Length') or ['0']
+        if (len(sizes) != 1 or not re.fullmatch(r'[0-9]{1,10}', sizes[0])
+                or int(sizes[0]) > limit or self.headers.get('Transfer-Encoding') is not None):
             raise ValueError('Corps de requête trop long ou non pris en charge.')
+        size = int(sizes[0])
         if (size or self.headers.get('Origin')) and self.headers.get_content_type() != mime:
             raise ValueError('Type de contenu inattendu.')
-        return self.rfile.read(size).decode('utf-8')
+        body = self.rfile.read(size)
+        if len(body) != size:
+            raise ValueError('Corps de requête incomplet.')
+        return body.decode('utf-8')
+
+    def read_json(self, limit=REQUEST_LIMIT):
+        def unique_fields(pairs):
+            fields = {}
+            for key, value in pairs:
+                if key in fields:
+                    raise ValueError('Un champ JSON est présent plusieurs fois.')
+                fields[key] = value
+            return fields
+
+        def reject_constant(_):
+            raise ValueError('Le document JSON contient un nombre non valide.')
+
+        try:
+            data = json.loads(self.read_body('application/json', limit) or '{}',
+                              object_pairs_hook=unique_fields, parse_constant=reject_constant)
+        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError):
+            raise ValueError('Le document JSON est illisible.') from None
+        if not isinstance(data, dict):
+            raise ValueError('Un objet JSON est attendu.')
+        return data
 
     def handle_api(self):
         if not self.gate():
@@ -315,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, file.read_bytes(), mimetypes.guess_type(file.name)[0] or 'application/octet-stream')
         followup = re.fullmatch(r'/api/listings/([a-zA-Z0-9._-]{1,128})/followup', path)
         if self.command == 'PUT' and followup:
-            data = json.loads(self.read_body('application/json') or '{}')
+            data = self.read_json()
             try:
                 saved = update_followup(app.store, followup.group(1), data)
             except KeyError:
@@ -323,18 +356,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, saved)
         if self.command == 'POST' and path == '/api/listings/manual':
             from radar.manual import add_manual
-            data = json.loads(self.read_body('application/json') or '{}')
+            data = self.read_json(MANUAL_IMPORT_LIMIT)
             row, created = add_manual(app.store, data)
             return self.reply(201 if created else 200, row)
         if self.command == 'POST' and path == '/api/search/clear':
-            data = json.loads(self.read_body('application/json') or '{}')
-            if not isinstance(data, dict) or set(data) != {'confirm'} or data['confirm'] is not True:
+            data = self.read_json()
+            if set(data) != {'confirm'} or data['confirm'] is not True:
                 raise ValueError('Confirme explicitement l’effacement de la recherche.')
             return self.reply(200, app.store.clear_search())
         if (self.command, path) in {('POST', '/api/runs'), ('PUT', '/api/settings')}:
-            data = json.loads(self.read_body('application/json') or '{}')
-            if not isinstance(data, dict):
-                raise ValueError('Un objet JSON est attendu.')
+            data = self.read_json()
             if path == '/api/settings':
                 return self.reply(200, app.store.update_settings(data))
             if data:

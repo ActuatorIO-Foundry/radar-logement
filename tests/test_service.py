@@ -47,9 +47,10 @@ class ServiceTest(unittest.TestCase):
         raw = f'{method} {path} HTTP/1.0\r\n'.encode()
         raw += ''.join(f'{name}: {value}\r\n' for name, value in headers.items()).encode() + b'\r\n' + body
         with self._pair() as (client, server):
-            client.sendall(raw)
+            client.settimeout(5)
             worker = threading.Thread(target=Handler, args=(server, ('127.0.0.1', 12345), SimpleNamespace(server_port=8766)), kwargs={'app': self.app}, daemon=True)
             worker.start()
+            client.sendall(raw)
             with http.client.HTTPResponse(client) as resp:
                 resp.begin()
                 data = resp.read()
@@ -279,6 +280,29 @@ class ServiceTest(unittest.TestCase):
         metrics = self.request('GET', '/api/metrics')[2]
         self.assertEqual(metrics['liveListings'], 0)
         self.assertNotIn(visit['note'], json.dumps(metrics, ensure_ascii=False))
+
+    def test_api_rejects_ambiguous_json_before_writing_settings(self):
+        body = b'{"budgetTarget":650,"budgetTarget":660}'
+        headers = {'Content-Type': 'application/json'}
+        before = self.request('GET', '/api/settings')[2]
+        self.assertEqual(self.request('PUT', '/api/settings', body, headers)[0], 400)
+        self.assertEqual(self.request('GET', '/api/settings')[2], before)
+
+    def test_manual_import_accepts_a_document_larger_than_32_kib(self):
+        listing = {'title': 'Appartement de démonstration', 'city': 'Rennes',
+                   'url': 'https://example.test/location/demo'}
+        # Legal JSON whitespace stands in for a photo without depending on an image decoder.
+        padding = b' ' * 40000
+        headers = {'Content-Type': 'application/json'}
+        body = padding + json.dumps(listing).encode()
+        self.assertEqual(self.request('POST', '/api/listings/manual', body, headers)[0], 201)
+
+    def test_origin_matches_the_protocol_reported_by_the_service(self):
+        path = '/api/settings'
+        self.assertEqual(self.request('PUT', path, {}, {'Origin': 'http://127.0.0.1:8766'})[0], 200)
+        proxy = {'Origin': 'https://127.0.0.1:8766', 'X-Forwarded-Proto': 'https'}
+        self.assertEqual(self.request('PUT', path, {}, proxy)[0], 200)
+        self.assertEqual(self.request('PUT', path, {}, {'Origin': 'https://127.0.0.1:8766'})[0], 403)
 
     def test_recovery_and_exclusive_access(self):
         with exclusive_store(self.directory):
