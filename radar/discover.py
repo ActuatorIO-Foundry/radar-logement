@@ -226,6 +226,9 @@ def _locality(address):
     except ValueError:
         return None
     code = str(address.get("postalCode") or "")
+    if fold(city) in ("toulon est", "toulon ouest"):
+        # These postal sectors belong to a single INSEE commune on the coverage map.
+        return "Toulon" if code in ("", "83000", "83100", "83200") else None
     if fold(city) in _DISTRICT_POSTCODES:
         prefix, maximum = _DISTRICT_POSTCODES[fold(city)]
         if re.fullmatch(prefix + r"\d{2}", code) and 1 <= int(code[-2:]) <= maximum:
@@ -455,6 +458,10 @@ def parse_listing(url, html, *, communes=()):
     outcome = "active" if is_rent and dwelling and evidence and len(body + description) > 45 else "unverified"
     if re.search(r"\b(?:a vendre|vente)\b", fold(title + " " + meta_title)):
         outcome = "unverified"
+    if outcome == "active" and adapter.agency_name:
+        agency = adapter.agency_name(page)
+        if agency:
+            row["agency"] = agency
     return dict(row, city=city, propertyType=property_type, rooms=rooms, price=price, price_basis=basis,
                 priceParserVersion=PRICE_PARSER_VERSION, area=area, bedrooms=bedrooms, floor=floor,
                 garage=_parking(normalized), title=title[:350], text=text[:5600], leaseText=lease_text, outcome=outcome,

@@ -21,7 +21,7 @@ CITY_NAMES = (
     "Solliès-Toucas", "Solliès-Ville", "Cuers", "Belgentier", "Signes",
     "Cuges-les-Pins", "Méounes-lès-Montrieux", "Pierrefeu-du-Var", "Le Pradet",
     "Puget-Ville", "Carqueiranne", "Hyères", "La Londe-les-Maures",
-    "Bormes-les-Mimosas", "Vidauban", "Lorgues",
+    "Bormes-les-Mimosas", "Vidauban", "Lorgues", "Néoules", "Rocbaron", "Le Luc", "Carnoules",
 )
 LOCALITIES = {fold(city): city for city in CITY_NAMES}
 REGIONAL_GROUPS = {
@@ -108,6 +108,9 @@ def selected_city(city, chosen):
         return chosen[key]
     if city and _QUALIFIED.fullmatch(city):
         return chosen.get(fold(town_name(city)))
+    # Publishers also label the eastern and western postal sectors as localities.
+    if key in ("toulon est", "toulon ouest"):
+        return chosen.get("toulon") or chosen.get("toulon insee 83137")
     district = _DISTRICT.fullmatch(key)
     return chosen.get(district[1].lower()) if district else None
 
@@ -248,6 +251,14 @@ EAST_AGENCIES = {
 # Public rental inventories with links to individual homes. The town lists
 # describe the agency's catchment. Each returned home still needs its own locality.
 VAR_RENTALS = {
+    # Member portfolios on FNAIM. Keep their direct websites' access policies separate.
+    "https://www.fnaim-var.com/agence-immobiliere-3018-citya-estublier-toulon/1/": (
+        "Toulon", "La Seyne-sur-Mer", "Le Beausset", "Bormes-les-Mimosas", "Le Luc"),
+    "https://www.fnaim-var.com/agence-immobiliere-3940-citya-sabl-immo-la-seyne-sur-mer/1/": (
+        "La Seyne-sur-Mer",),
+    "https://www.fnaim-var.com/agence-immobiliere-951-century-21-ouest-immo-toulon-ouest/1/": ("Toulon",),
+    "https://www.fnaim-var.com/agence-immobiliere-3436-jcg-immobilier-cuers/1/": (
+        "Cuers", "La Valette-du-Var", "Carnoules"),
     "https://www.lesagencesboyer.fr/location/1": ("Bandol", "Toulon"),
     "https://www.agenceduvieuxportstcyr.com/a-louer/1": ("Saint-Cyr-sur-Mer", "Signes", "Le Beausset"),
     "https://www.agence-aid.fr/fr/location-immobilier-cuges.htm": ("Cuges-les-Pins", "Signes"),
@@ -276,6 +287,28 @@ FNAIM_PLACES = {
     "La Farlède": "15763-la-farlede",
     "La Valette-du-Var": "16432-la-valette-du-var",
     "Solliès-Pont": "29481-sollies-pont",
+    # The portal's city pages publish these paths under « Biens à la location ».
+    "Saint-Cyr-sur-Mer": "30587-st-cyr-sur-mer",
+    "Le Beausset": "17514-le-beausset",
+    "Le Castellet": "17629-le-castellet",
+    "La Cadière-d’Azur": "15387-la-cadiere-d-azur",
+    "Évenos": "11106-evenos",
+    "Le Revest-les-Eaux": "18204-le-revest-les-eaux",
+    "Saint-Mandrier-sur-Mer": "32111-st-mandrier-sur-mer",
+    "La Garde": "15868-la-garde",
+    "Solliès-Toucas": "29482-sollies-toucas",
+    "Solliès-Ville": "29483-sollies-ville",
+    "Cuers": "9313-cuers",
+    "Belgentier": "2933-belgentier",
+    "Signes": "29335-signes",
+    "Puget-Ville": "26560-puget-ville",
+    "Méounes-lès-Montrieux": "21350-meounes-les-montrieux",
+    "Néoules": "23600-neoules",
+    "Rocbaron": "27498-rocbaron",
+    "Pierrefeu-du-Var": "25410-pierrefeu-du-var",
+    "Le Pradet": "18169-le-pradet",
+    "Carqueiranne": "5856-carqueiranne",
+    "La Londe-les-Maures": "16006-la-londe-les-maures",
 }
 
 
@@ -287,7 +320,10 @@ def var_town_catalogues(city, *, property_type="any"):
     name = LOCALITIES.get(fold(town_name(city)))
     results = []
     if name in FNAIM_PLACES:
-        results.append(f"https://www.fnaim-var.com/{FNAIM_PLACES[name]}/locations/1")
+        places = [FNAIM_PLACES[name]]
+        if name == "Toulon":
+            places.extend(("38195-toulon-est", "38196-toulon-ouest"))
+        results.extend(f"https://www.fnaim-var.com/{place}/locations/1" for place in places)
     if name in {"Hyères", "La Crau", "La Farlède", "Toulon"}:
         kinds = {"house": ("maison",), "apartment": ("appartement",)}.get(property_type, ("appartement", "maison"))
         place = next(p for p in localities.by_name(name) if p["department"] == "83")

@@ -1,5 +1,10 @@
 # Historique des versions
 
+## 1.7.0 · 4 décembre 2026
+
+- Dans le Var, la recherche inclut de nouveaux catalogues communaux, les secteurs est et ouest de Toulon et quatre portefeuilles d’agences qui publient aussi leurs locations sur FNAIM Var. Les fiches et le comparatif indiquent l’agence quand l’éditeur la précise.
+- Le lecteur HTTPS accorde des délais distincts à la connexion et à la lecture. Il réessaie une fois après leur expiration en respectant les règles et les temporisations de l’éditeur. Le journal précise à quelle étape la dernière tentative a expiré.
+
 ## 1.6.0 · 4 décembre 2026
 
 - La recherche conserve ses tâches de catalogue, de pagination et de fiche dans SQLite. Après un redémarrage, le moteur reprend la recherche ouverte avec le même identifiant et réutilise ses lectures terminées. Le journal détaille le travail restant et les issues de lecture par commune et par source.

@@ -28,6 +28,12 @@ Les catalogues nationaux d’Orpi, Century 21 et LeSiteImmo restent dans le plan
 
 Le lecteur contrôle les chemins autorisés dans `robots.txt`, les redirections, les refus HTTP et les délais de l’hôte. L’accès peut donc être restreint au moment de la recherche même pour un catalogue de faits. Les photos d’éditeurs et les informations de contact ne sont pas redistribuées. Une nouvelle clause, un refus d’éditeur ou un accord documenté justifie une modification de la politique et de son test de transport. Les parcours communaux disponibles se trouvent dans `radar/sources.py`.
 
+### Locations rediffusées dans le Var
+
+Les agences adhérentes publient une partie de leurs mandats sur FNAIM Var. Pour les communes concernées, Radar parcourt les catalogues municipaux de location et les portefeuilles de Citya Estublier, Citya Sabl Immo, Century 21 Ouest Immo et JCG Immobilier Cuers. Le catalogue de Toulon comprend aussi des éditions Est et Ouest. Les portefeuilles peuvent contenir des ventes et des parkings. Le lecteur suit les liens individuels de location de logements publiés par FNAIM et vérifie leur commune. [Annuaire des agences adhérentes](https://www.fnaim-var.com/nos-agences/15) · [Portefeuille JCG](https://www.fnaim-var.com/agence-immobiliere-3436-jcg-immobilier-cuers/1/)
+
+La fiche affiche FNAIM Var comme éditeur et le nom de l’agence lorsqu’il est indiqué dans la rubrique d’attribution. Une publication FNAIM compte comme une lecture sur ce domaine uniquement. Le nombre de biens supplémentaires présents exclusivement sur les portails restreints reste inconnu. La lecture personnelle de caractéristiques factuelles conserve les limites documentées pour FNAIM Var. [Conditions de l’éditeur](https://www.fnaim-var.com/mentions-legales/)
+
 ## Exemple national sous conditions
 
 Le catalogue Crous est partagé entre secteurs. Le radar lit le plan du site, suit les liens de campagne publiés et les numéros de page annoncés par l’éditeur. Il applique les communes du profil aux adresses. L’identifiant de campagne peut changer chaque année. Une chambre disponible uniquement après identification reste à vérifier sur le portail. Les photos, la candidature, le dossier et les espaces authentifiés restent sous contrôle de l’étudiant. [Plan du site](https://trouverunlogement.lescrous.fr/sitemap)

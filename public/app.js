@@ -1564,6 +1564,7 @@ function showDetail(id) {
   const facts = [
     ['Référence', r.id],
     ...(plain(r.source) ? [['Éditeur', r.source + (r.checkedAt ? ' · consulté le ' + formatDate(r.checkedAt, true) : '')]] : []),
+    ...(plain(r.agency) ? [['Agence de l’annonce', r.agency]] : []),
     ['Commune', r.city || 'Non renseignée'],
     ['Durée de location', leaseLabels[listingLeasePeriod(r)]],
     ...(r.leaseEvidence ? [['Mention dans l’annonce', r.leaseEvidence]] : []),

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from . import crous, orpi
+from . import crous, fnaim_var, orpi
 
 if TYPE_CHECKING:
     from ..discover import Page
@@ -22,10 +22,12 @@ class HTMLAdapter:
     option: str | None = None
     catalogue_url: str | None = None
     access_context: Callable[[bool], AbstractContextManager] | None = None
+    agency_name: Callable[[Page], str | None] | None = None
 
 
 _STANDARD = HTMLAdapter()
 _ADAPTERS = {
+    "fnaim-var.com": HTMLAdapter(agency_name=fnaim_var.agency_name, catalogue_links=fnaim_var.catalogue_links),
     "orpi.com": HTMLAdapter(local_empty=orpi.local_empty),
     crous.DOMAIN: HTMLAdapter(parse_detail=crous.parse_detail, catalogue_links=crous.catalogue_links,
                              city_hint=crous.card_city, option="studentHousing", catalogue_url=crous.CATALOGUE_URL,

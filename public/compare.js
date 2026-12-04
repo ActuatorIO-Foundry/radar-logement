@@ -129,6 +129,7 @@
     ['Provenance', row => origins[row.origin] || unknown],
     ['Publication', published],
     ['Éditeur', row => row.source || unknown],
+    ['Agence de l’annonce', row => row.agency || unknown, row => Boolean(row.agency)],
     ['Date de consultation', row => row.checkedAt ? formatDate(row.checkedAt, true) : unknown],
     ['Source', sourceLink],
   ];
