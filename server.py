@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
-from radar import __version__
+from radar import __version__, visit_guide
 from radar.task_queue import CollectionQueue
 from radar.followup import with_followups, update_followup
 from radar.store import AlreadyRunning, Store, encode, now
@@ -335,6 +335,20 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/' and read:
                 return self.reply(200, LOGIN, 'text/html; charset=utf-8')
             return self.reply(401, {'error': 'Jeton requis. Ouvre la page d’accueil pour te connecter.'})
+        detail = re.fullmatch(r'/api/listings/([a-zA-Z0-9._-]{1,128})/(history|visit-guide|photo)', path)
+        if detail and (read or (self.command == 'POST' and detail[2] == 'visit-guide')):
+            listing_id, resource = detail.groups()
+            try:
+                if resource == 'history':
+                    return self.reply(200, {'events': app.store.listing_history(listing_id)})
+                if resource == 'photo':
+                    return self.reply(200, app.store.listing_photo(listing_id), 'image/jpeg')
+                use_model = self.command == 'POST'
+                if use_model and self.read_json():
+                    raise ValueError('Le guide utilise les critères enregistrés.')
+                return self.reply(200, visit_guide.prepare(app.store.listing(listing_id), use_model))
+            except KeyError:
+                return self.reply(404, {'error': 'Ressource introuvable pour ce logement.'})
         if read:
             if path in ('/api/communes', '/api/communes/radius', '/api/communes/sectors'):
                 return self.reply(200, commune_results(path, urlsplit(self.path).query))

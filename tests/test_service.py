@@ -321,3 +321,24 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(result['settings']['communes'], ['Rennes'])
         self.assertEqual(len(self.store.runs()), 1)
         self.assertIsNone(self.app.resume())
+
+    def test_resources_require_authorization_and_match_only_saved_listings(self):
+        import base64
+        from pathlib import Path
+        from radar.manual import add_manual
+        image = (Path(__file__).parent / 'fixtures' / 'manual-photo.jpg').read_bytes()
+        uri = "data:image/jpeg;base64," + base64.b64encode(image).decode()
+        listing, _ = add_manual(self.store, {
+            "url": "https://example.test/annonce/1", "title": "Appartement témoin", "city": "Lille",
+            "photoData": uri, "photoAuthorized": True})
+        self.app.token = "local-test"
+        auth = {"Authorization": "Bearer " + self.app.token}
+        path = "/api/listings/" + listing["id"]
+        for resource in ("visit-guide", "photo", "history"):
+            self.assertEqual(self.request("GET", path + "/" + resource)[0], 401)
+            self.assertEqual(self.request("GET", "/api/listings/absent/" + resource, headers=auth)[0], 404)
+        self.assertIn("checks", self.request("GET", path + "/visit-guide", headers=auth)[2])
+        self.assertEqual(self.request("GET", path + "/history", headers=auth)[2]["events"][0]["kind"], "manual")
+        status, headers, photo = self.request("GET", path + "/photo", headers=auth)
+        self.assertEqual((status, headers.get_content_type(), photo[:2]), (200, "image/jpeg", bytes.fromhex("ffd8")))
+        self.assertEqual(self.request("POST", path + "/visit-guide", {"unexpected": True}, auth)[0], 400)

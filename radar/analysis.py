@@ -28,7 +28,9 @@ def monthly_cost(row: dict, listed: float | None, basis: str | None, criteria: d
     if preferences.parking_required(criteria) and row.get("parkingIncluded") is not True:
         extra = row.get("garageExtra")
         parking = extra if number(extra) and extra >= 0 else None
-    aid, travel = criteria["monthlyAid"], criteria["monthlyTravel"]
+    aid = criteria["monthlyAid"]
+    personal_travel = row.get("monthlyTravel")
+    travel = personal_travel if number(personal_travel) and personal_travel >= 0 else criteria["monthlyTravel"]
     missing = [label for value, label in ((housing, "loyer charges comprises"), (parking, "stationnement"),
                                           (aid, "aides estimées"), (travel, "déplacements mensuels")) if value is None]
     total = None if missing else round(max(0, housing + parking - aid) + travel, 2)

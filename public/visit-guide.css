@@ -1,0 +1,4 @@
+[data-visit-guide] summary { cursor: pointer; font-weight: 650; padding-block: .75rem; }
+[data-visit-guide] ol { padding-inline-start: 1.5rem; }
+[data-visit-guide] li { margin-block: .5rem; }
+[data-visit-guide] [role="status"]:empty { display: none; }

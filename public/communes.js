@@ -5,7 +5,7 @@
   const nameKey = value => String(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/œ/g, 'oe').replace(/[^a-z0-9]+/g, ' ').trim();
   const id = item => item.code || 'name-' + nameKey(item.name);
   const city = item => {
-    const row = {name: item.name, code: item.code || '', department: item.department || ''};
+    const row = {name: item.name, code: item.code || '', department: item.department || '', lat: item.lat, lon: item.lon};
     row.postcodes = Array.isArray(item.postcodes) ? item.postcodes : [];
     return row;
   };
@@ -36,12 +36,12 @@
       '<div class="geo-search"><input type="search" id="commune-query" role="combobox" aria-autocomplete="list" aria-expanded="false" ' +
       'aria-controls="commune-results" aria-describedby="geo-hint" autocomplete="off" placeholder="Nom, code postal ou département">' +
       '<ul role="listbox" aria-label="Communes proposées" id="commune-results" hidden></ul></div>' +
-      '<p class="hint" id="geo-hint">Par exemple Ollioules, 83190 ou 83. Sélectionnez une commune pour régler son rayon.</p>' +
+      '<p class="hint" id="geo-hint">Recherchez par nom, code postal ou code INSEE, puis choisissez le rayon autour de la commune.</p>' +
       '<details class="geo-group"><summary>Ajouter plusieurs communes par secteur</summary>' +
       '<label class="form-field"><span>Secteur</span><select data-group-select></select></label>' +
       '<div data-group-choices></div></details>' +
       '<p class="geo-status" data-geo-status role="status" aria-live="polite"></p>' +
-      '<div id="geo-centers" data-geo-selection></div><div data-geo-toggle></div><div data-geo-area></div><div data-geo-preview></div>' +
+      '<div id="geo-centers" data-geo-selection></div><div data-geo-toggle></div><div data-geo-area></div><div data-geo-map></div><div data-geo-preview></div>' +
       '<p class="hint geo-attribution">Référentiel 2026 · <a href="/communes-sources.html" target="_blank" rel="noopener noreferrer">Sources géographiques</a></p>';
     const input = host.querySelector('#commune-query');
     const results = host.querySelector('#commune-results');
@@ -98,6 +98,14 @@
         (model.allCenters ? 'Réduire la sélection' : 'Afficher les ' + (model.areas.length - visibleCenters.length) + ' autres communes') +
         '</button>' : '';
       const area = model.active;
+      const map = host.querySelector('[data-geo-map]');
+      if (area?.code) {
+        model.mapMemory ||= {};
+        window.RadarMap.mount(map, {area, anchors: model.areas, exclusions: model.exclusions || new Set(), listings: [], api, safe, memory: model.mapMemory});
+      } else {
+        map.mapRequest = null;
+        map.replaceChildren();
+      }
       if (!area) { editor.innerHTML = ''; return; }
       if (!area.code) {
         editor.innerHTML = '<p class="hint">' + safe(area.name) + ' provient de votre ancien profil. ' +
@@ -281,7 +289,7 @@
         const code = button.dataset.excludeCode;
         if (model.exclusions.has(code)) model.exclusions.delete(code);
         else model.exclusions.add(code);
-        model.open = true; onChange(); drawPreview();
+        model.open = true; onChange(); drawAreas(); drawPreview();
         preview.querySelector('[data-exclude-code="' + code + '"]')?.focus({preventScroll: true});
       } else if ('moreGeo' in button.dataset) {
         model.visible += 50; drawPreview();

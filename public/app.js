@@ -44,6 +44,7 @@ function webUrl(value) {
 
 const drawings = {
   radar: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="m12 12 7-7"/>',
+  map: '<path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3Zm6-3v15m6-12v15"/>',
   archive: '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11h14V8m-10 4h6"/>',
   history: '<path d="M3 11a9 9 0 1 1 1 6M3 5v6h6m3-4v5l3 2"/>',
   tune: '<path d="M3 7h5m5 0h8M3 17h10m5 0h3"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>',
@@ -63,6 +64,7 @@ const icon = (name) =>
   '</svg>';
 const pages = {
   veille: ['Veille immobilière', 'radar'],
+  carte: ['Carte', 'map'],
   dossier: ['Archives', 'archive'],
   journal: ['Journal', 'history'],
   reglages: ['Mon profil', 'tune'],
@@ -117,13 +119,15 @@ const chip = (value, family) => {
     '<span class="chip ' + match[1] + '"><b aria-hidden="true"></b>' + safe(match[0]) + '</span>'
   );
 };
-const knownBudgetTotal = (row) =>
-  numeric(row.price) &&
+const knownBudgetTotal = (row) => row.monthlyCost
+  ? numeric(row.price) && numeric(row.monthlyCost.housing) && numeric(row.monthlyCost.parking)
+  : numeric(row.price) &&
   row.priceBasis === 'CC' &&
   (row.scoreMode === 'profile' || !(row.parkingIncluded === false && !numeric(row.garageExtra)));
 const priceCellLabel = (row) =>
   knownBudgetTotal(row)
     ? 'Total CC'
+    : row.monthlyCost && !numeric(row.monthlyCost.parking) ? 'Stationnement à chiffrer'
     : row.parkingIncluded === false && !numeric(row.garageExtra) && row.priceBasis === 'CC'
       ? 'CC · garage à chiffrer'
       : row.priceBasis === 'HC'
@@ -173,6 +177,11 @@ const defaultFilters = () => ({
   garage: 'all',
   leasePeriod: 'all',
   status: 'open',
+  dpe: 'all',
+  floor: 'all',
+  cost: 'all',
+  change: 'all',
+  expanded: false,
   followup: 'all',
   sort: 'match',
   page: 1,
@@ -192,6 +201,8 @@ const ui = {
   openDiagnostics: new Set(),
   coverageQueries: new Map(),
   leadPages: new Map(),
+  mapCenter: '',
+  mapMemory: {},
   localRun: null,
   pollTimer: null,
   pollErrors: 0,
@@ -349,7 +360,16 @@ async function poll(id) {
       if (!(await refresh())) render();
       return;
     }
-    render();
+    if (currentPage() === 'journal') render();
+    else {
+      renderNotice();
+      const tile = currentPage() === 'veille' && $('.run-tile');
+      if (tile) {
+        const keepJournalFocus = tile.contains(document.activeElement);
+        tile.outerHTML = runTile();
+        if (keepJournalFocus) $('.run-tile a')?.focus({preventScroll:true});
+      }
+    }
     schedulePoll();
   } catch (error) {
     if (revision !== ui.searchRevision) return;
@@ -533,7 +553,7 @@ function runTile() {
         (run.stats.verified === 1 ? ' fiche publiée vérifiée' : ' fiches publiées vérifiées') + ' dans cette recherche. ' : '') +
       safe(coverageSummary(run)) +
       (errorCount ? ' ' + safe(errorCount) + ' en erreur.' : '') +
-      '</p>' : '') + '</div><a class="ghost" href="#journal">Journal ' +
+      '</p>' + window.RadarProgress.headline(run) : '') + '</div><a class="ghost" href="#journal">Journal ' +
     icon('arrow') +
     '</a></section>'
   );
@@ -632,7 +652,13 @@ function listingsPanel(origin) {
       ],
       f.sort,
     ) +
-    '</div><div id="result-area"></div></section>'
+    '</div><details class="advanced-filters" data-advanced="' + origin + '" ' + (f.expanded ? 'open' : '') +
+    '><summary>Filtres avancés<span data-filter-count></span></summary><div class="toolbar">' +
+    filterControl('dpe', 'Classe énergétique', [['all','Toutes les classes'], ...[...'ABCDEFG'].map(grade => [grade,grade]), ['unknown','Non renseignée']], f.dpe) +
+    filterControl('floor', 'Étage', [['all','Tous les étages'],['ground','Rez-de-chaussée'],['upper','Étage supérieur'],['unknown','Non renseigné']], f.floor) +
+    filterControl('cost', 'Coût mensuel estimé', [['all','Tous'],['known','Chiffré'],['unknown','À compléter']], f.cost) +
+    filterControl('change', 'Dernier changement', [['all','Tous'],['priceDrop','Prix en baisse'],['available','De nouveau disponible'],['unavailable','Fiche retirée'],
+      ['firstSeen','Première observation']], f.change) + '</div></details><div id="result-area"></div></section>'
   );
 }
 function normalize(value) {
@@ -648,6 +674,12 @@ function resultRows(origin) {
     q = normalize(f.text);
   const rows = ui.data.listings.filter((row) => {
     if (!inView(row, origin)) return false;
+    const dpe = /^[A-G]$/i.test(row.dpe) ? row.dpe.toUpperCase() : 'unknown';
+    if (f.dpe !== 'all' && dpe !== f.dpe) return false;
+    if (f.floor === 'ground' && row.floor !== 0 || f.floor === 'upper' && !(numeric(row.floor) && Number(row.floor) > 0) ||
+        f.floor === 'unknown' && numeric(row.floor)) return false;
+    if (f.cost === 'known' && !numeric(row.monthlyCost?.total) || f.cost === 'unknown' && numeric(row.monthlyCost?.total)) return false;
+    if (f.change !== 'all' && row.lastChange?.kind !== f.change) return false;
     if (f.leasePeriod !== 'all' && listingLeasePeriod(row) !== f.leasePeriod) return false;
     if (window.RadarFollowup && !window.RadarFollowup.matches(row, f.followup)) return false;
     if (f.status === 'open' && !qualified(row)) return false;
@@ -678,6 +710,7 @@ function resultRows(origin) {
         return { candidate: 0, review: 1 }[row.match?.status] ?? 2;
       };
       const gap = rank(a) - rank(b) ||
+        (settings.criteria?.rankingWeights ? val(b.score, -1) - val(a.score, -1) : 0) ||
         list(a.match?.missing).length - list(b.match?.missing).length ||
         val(b.match?.preferenceHits, -1) - val(a.match?.preferenceHits, -1);
       if (gap) return gap;
@@ -711,16 +744,20 @@ function resultRow(row) {
       leaseLabels[listingLeasePeriod(row)],
       row.availableFrom ? 'Libre à partir du ' + formatDate(row.availableFrom) : null,
       row.verification && row.verification !== 'active' ? verificationText[row.verification] : null,
+      plain(row.source) && row.checkedAt ? row.source + ' · ' + formatDate(row.checkedAt) : null,
     ]
       .filter(Boolean)
       .join(' · ');
   return (
-    '<tr><td><button class="list-title" type="button" data-detail="' +
+    '<tr><td>' + (window.RadarAnalysis.photoUrl(row) ? '<img class="listing-thumb" loading="lazy" alt="" src="' +
+      safe(window.RadarAnalysis.photoUrl(row)) + '">' : '') + '<button class="list-title" type="button" data-detail="' +
     safe(row.id) +
     '">' +
     safe(row.title || 'Annonce sans titre') +
     '</button><span class="subline">' +
     safe(meta || 'Localisation non renseignée') + '</span>' +
+    (['priceDrop','priceRise','available','unavailable','sourceAdded'].includes(row.lastChange?.kind)
+      ? '<small class="event-label">' + safe(window.RadarAnalysis.eventNames[row.lastChange.kind]) + '</small>' : '') +
     (row.match?.status ? '<span class="match-line">' + chip(row.match.status, 'match') +
       (list(row.match.missing).length ? '<small>' + list(row.match.missing).length + ' à confirmer</small>' : '') + '</span>' : '') +
     '</td>' +
@@ -758,6 +795,9 @@ function paintResults() {
     f = filters[origin],
     rows = resultRows(origin),
     total = ui.data.listings.filter((r) => inView(r, origin)).length;
+  const advanced = ['dpe','floor','cost','change'].filter(key => f[key] !== 'all').length;
+  const countLabel = document.querySelector('[data-filter-count]');
+  if (countLabel) countLabel.textContent = advanced ? ' · ' + advanced + (advanced === 1 ? ' actif' : ' actifs') : '';
   const count = rows.length,
     pages = Math.max(1, Math.ceil(count / resultSize));
   f.page = Math.min(f.page, pages);
@@ -765,17 +805,24 @@ function paintResults() {
   if (!count) {
     const archived = origin === 'baseline',
       filtered = total > 0,
-      dnsFailure = !archived && hasDnsFailure(latestRuns()[0]);
+      lastRun = latestRuns()[0],
+      dnsFailure = !archived && hasDnsFailure(lastRun);
+    const taskRows = list(lastRun?.taskProgress ?? lastRun?.stats?.taskProgress);
+    const incomplete = !archived && (['failed','interrupted','partial'].includes(lastRun?.status) ||
+      taskRows.some(row => row.error > 0 || row.restricted > 0 || row.unknown > 0 || row.remaining > 0));
+    const allEmpty = taskRows.length > 0 && taskRows.every(row => row.planned > 0 && row.planned === row.empty);
     const heading = filtered
       ? 'Aucune annonce pour ces filtres'
       : archived
         ? 'Aucun dossier initial chargé'
-        : dnsFailure ? 'Collecte interrompue' : 'Aucune annonce issue des recherches';
+        : dnsFailure ? 'Collecte interrompue' : allEmpty ? 'Les catalogues consultés indiquent zéro résultat' :
+          incomplete ? 'Aucune annonce confirmée' : 'Aucune annonce issue des recherches';
     const body = filtered
       ? 'Modifiez les filtres pour revoir les annonces de cette vue.'
       : archived
         ? 'Le dossier historique est vide.'
         : dnsFailure ? 'Vous pouvez ajouter une annonce manuellement pendant l’interruption.' :
+          incomplete && !allEmpty ? 'La couverture est incomplète. Le journal indique les accès restreints, les erreurs et les lectures en attente.' :
           list(ui.data.settings?.communes).length ? 'Le journal détaille les sources consultées et le bilan de la recherche.' :
             'Ajoutez vos communes et choisissez vos critères dans le profil avant la première recherche.';
     el.innerHTML =
@@ -900,15 +947,19 @@ function dashboard() {
     open = data.listings.filter((r) => inView(r, 'live') && qualified(r));
   const cities = list(s.communes);
   if (!data.listings.some(row => inView(row, 'live')) && !latestRuns().length) {
-    return header('Recherche locative', 'Veille immobilière', 'Retrouvez ici les annonces comparées à votre profil.') +
-      '<section class="onboarding panel"><div><h2>' + (cities.length ? 'Votre périmètre est prêt' : 'Où souhaitez-vous habiter&nbsp;?') + '</h2>' +
-      (cities.length ? '<p>Lancez une recherche pour retrouver ici les annonces comparées à votre profil.</p>' :
-        '<p>Choisissez vos communes et vos critères pour lancer votre première recherche.</p>') +
-      '<div class="btns">' + (cities.length ? runButton() : '') +
-      '<a class="' + (cities.length ? 'secondary' : 'primary') + '" href="#reglages">' +
-      icon('tune') + (cities.length ? 'Modifier mon profil' : 'Configurer mon profil') + '</a>' + addListingButton +
-      '</div></div><aside><span>Périmètre enregistré</span><strong>' + safe(cities.length ? cities.join(', ') : 'Aucune commune choisie') +
-      '</strong><span>Budget mensuel cible</span><strong>' + safe(money(s.budgetTarget)) + '</strong></aside></section>' +
+    const configured = cities.length > 0;
+    return header('Recherche locative', 'Veille immobilière', 'Votre espace de recherche et de suivi des logements.') +
+      '<section class="atlas-welcome"><div class="atlas-intro"><h2>' + (configured ? 'Votre périmètre est prêt.' : 'Où souhaitez-vous habiter ?') + '</h2>' +
+      '<p>' + (configured ? 'Lancez la collecte pour vérifier les sources de votre périmètre.' :
+        'Choisissez une commune, tracez votre rayon et indiquez ce qui compte pour votre prochain logement.') + '</p>' +
+      '<div class="btns">' + (configured ? runButton() : '') +
+      '<a class="' + (configured ? 'secondary' : 'primary') + '" href="#reglages">' +
+      (configured ? 'Modifier mon profil' : 'Configurer mon profil') + icon('arrow') + '</a></div>' +
+      (configured ? '<dl class="start-summary"><div><dt>Périmètre</dt><dd>' + cities.length + (cities.length === 1 ? ' commune' : ' communes') +
+      '</dd></div><div><dt>Budget cible</dt><dd>' + safe(money(s.budgetTarget)) + '</dd></div></dl>' : '') + '</div>' +
+      '<figure class="atlas-art"><img alt="Répartition des centres communaux en France métropolitaine" src="/atlas-france.svg" width="367" height="342"><figcaption>Centres des communes · <a href="/communes-sources.html" target="_blank" rel="noopener noreferrer">Sources</a></figcaption></figure></section>' +
+      '<section class="import-callout"><span class="ico-wrap">' + icon('home') + '</span><div><h2>Vous avez déjà trouvé une annonce ?</h2>' +
+      '<p>Gardez son lien, comparez son coût et préparez votre visite.</p></div>' + addListingButton + '</section>' +
       (hasArchive() ? '<a class="link" href="#dossier">Consulter les annonces archivées ' + icon('arrow') + '</a>' : '') +
       manualPortals(cities);
   }
@@ -933,9 +984,33 @@ function dashboard() {
     metric('Écartées du profil', data.listings.filter(row => inView(row, 'live') && row.status === 'excluded').length) +
     '</div>' +
     runTile() +
+    (open.length ? '<p class="quality-caption">Parmi les annonces à étudier · Publications vérifiées <strong>' +
+      open.filter(row => row.verification === 'active').length + '/' + open.length + '</strong> · Coûts mensuels complets <strong>' +
+      open.filter(row => numeric(row.monthlyCost?.total)).length + '/' + open.length + '</strong></p>' : '') +
     listingsPanel('live') +
     manualPortals(cities)
   );
+}
+function mapPage() {
+  const anchors = list(ui.data.settings.geoAreas).filter(area => area.code);
+  const title = header('Périmètre de recherche', 'Carte des communes',
+    'Explorez les communes suivies autour de chaque point de départ.');
+  if (!anchors.length) return title + '<section class="panel map-empty"><h2>Choisir un point de départ</h2>' +
+    '<p>Sélectionnez une commune dans le référentiel pour afficher sa position et ses voisines.</p>' +
+    '<a class="primary" href="#reglages">Configurer mon périmètre</a></section>';
+  const anchor = anchors.find(a => a.code === ui.mapCenter) || anchors[0];
+  return title + '<section class="panel atlas-panel"><div class="panel-head"><label class="form-field"><span>Point de départ</span>' +
+    '<select id="atlas-center">' + options(anchors.map(a => [a.code, a.name + ' (' + a.department + ')']), anchor.code) + '</select></label>' +
+    '<div class="map-radius-label">' + (anchor.radiusKm ? safe(anchor.radiusKm) + ' km de rayon' : 'Commune seule') +
+    '<a class="link" href="#reglages">Modifier le périmètre</a></div></div><div id="atlas-map"></div></section>';
+}
+function mountAtlas() {
+  const host = $('#atlas-map');
+  if (!host) return;
+  const settings = ui.data.settings, anchors = list(settings.geoAreas);
+  const area = anchors.find(a => a.code === $('#atlas-center').value);
+  window.RadarMap.mount(host, {area, anchors, exclusions: new Set(list(settings.excludedCommuneCodes)),
+    listings: ui.data.listings.filter(row => inView(row, 'live')), cities: settings.communes, api, safe, memory: ui.mapMemory});
 }
 function baseline() {
   const rows = ui.data.listings.filter((r) => r.origin === 'baseline');
@@ -1094,6 +1169,18 @@ function manualLeads(run) {
     '<p class="hint">La commune et la disponibilité de ces logements restent à confirmer auprès de l’éditeur.</p>' +
     '<ul class="site-error-list manual-leads">' + rows + '</ul>' + pagination);
 }
+function catalogueLinks(run) {
+  const links = list(run.stats?.catalogueLeads).filter(lead => {
+    const url = webUrl(lead.url);
+    return url && /^https:\/\//i.test(lead.url) && new URL(url).origin !== location.origin;
+  });
+  if (!links.length) return '';
+  return diagnosticDetails(run.id + '/catalogues-manuels', 'Catalogues à consulter manuellement (' + links.length + ')',
+    '<ul class="site-error-list manual-leads">' + links.map(lead =>
+      '<li><a href="' + safe(lead.url) + '" target="_blank" rel="noopener noreferrer">' + safe(lead.site || new URL(lead.url).hostname) +
+      ' ' + icon('open') + '</a><small class="lead-url">' + safe(new URL(lead.url).pathname) + '</small><small>' +
+      safe(lead.reason || 'Accès manuel') + '</small></li>').join('') + '</ul>' + addListingButton);
+}
 function catalogueResult(row, key) {
   const counts = [
     [row.cataloguesEmpty, 'catalogue indique zéro résultat', 'catalogues indiquent zéro résultat'],
@@ -1177,8 +1264,8 @@ function journal() {
               : '') +
             '<div class="run-source-errors"><strong>Sites en erreur</strong>' +
             siteErrorCell(report, run.id + '/sources', activeStatus(run.status)) + '</div>' +
-            unreadLinks(run) +
-            '<div data-leads-body>' + (ui.openHistory.has(String(run.id)) ? manualLeads(run) : '') + '</div>' +
+            '<div data-task-progress></div>' + unreadLinks(run) +
+            '<div data-leads-body>' + (ui.openHistory.has(String(run.id)) ? manualLeads(run) + catalogueLinks(run) : '') + '</div>' +
             '<section class="commune-coverage"><h3>Vérification par commune</h3><p>' + safe(coverageSummary(run)) +
             '</p><div data-coverage-body>' + (ui.openHistory.has(String(run.id)) ? coverageTable(run) : '') + '</div></section>' +
             (stages.length
@@ -1256,11 +1343,11 @@ function draftSettings() {
       geography: window.RadarCommunes.draft(s),
       criteria: {
         propertyType: 'any', minRooms: null, maxRooms: null,
-        minBedrooms: 2, minArea: null, groundFloor: 'exclude', furnishing: 'any', parking: 'any',
+        minBedrooms: 0, minArea: null, groundFloor: 'allow', furnishing: 'any', parking: 'any',
         maxDpe: null, elevatorFromFloor: null, minGarageLength: null, minGarageWidth: null,
         minGarageDoorWidth: null, moveInBy: null,
         leasePeriod: s.criteria?.longTerm === false ? 'any' : 'annual', ...s.criteria,
-        amenities: [...list(s.criteria?.amenities)],
+        amenities: [...list(s.criteria?.amenities)], requiredAmenities: [...list(s.criteria?.requiredAmenities)],
       },
       dirty: false,
     };
@@ -1328,7 +1415,13 @@ function settings() {
     '<div id="geo-picker"></div></div>' +
     '<div class="form-section"><h2>Budget mensuel</h2><p class="desc">Indiquez les montants charges comprises, stationnement inclus.</p>' +
     '<div class="form-grid">' + numberField('budgetTarget', 'Budget cible (€)', d.budgetTarget, 1, 'max="20000" required') +
-    numberField('budgetMax', 'Plafond exploratoire (€)', d.budgetMax, 1, 'max="20000" required') + '</div></div>' +
+    numberField('budgetMax', 'Plafond exploratoire (€)', d.budgetMax, 1, 'max="20000" required') + '</div>' +
+    '<h3>Reste à payer estimé</h3><p class="desc">Renseignez 0 si le montant est nul. Un champ vide gardera le total à confirmer.</p>' +
+    '<div class="form-grid">' + numberField('monthlyAid', 'Aides estimées par mois (€)', c.monthlyAid, 0, 'data-criterion="monthlyAid" placeholder="Inconnu"', 0.01) +
+    numberField('monthlyTravel', 'Déplacements par mois (€)', c.monthlyTravel, 0, 'data-criterion="monthlyTravel" placeholder="Inconnu"', 0.01) + '</div></div>' +
+    '<div class="form-section"><h2>Sources spécialisées</h2><label class="check"><input type="checkbox" data-criterion="studentHousing" ' +
+    (c.studentHousing ? 'checked' : '') + '> Inclure les logements étudiants des Crous (usage personnel non lucratif)</label>' +
+    '<p class="hint">Places et éligibilité à confirmer auprès du Crous.</p></div>' +
     '<div class="form-section"><h2>Durée et disponibilité</h2><div class="form-grid lease-options">' +
     select('leasePeriod', 'Durée de location recherchée', [['annual', 'À l’année · résidence principale'],
       ['temporary', 'Temporaire · étudiant, mobilité ou durée limitée'], ['seasonal', 'Saisonnière · vacances'], ['any', 'Toutes les durées']]) +
@@ -1344,6 +1437,8 @@ function settings() {
     select('groundFloor', 'Rez-de-chaussée', [['allow', 'Accepté'], ['preferAbove', 'Étage supérieur préféré'], ['exclude', 'Exclu']]) +
     select('furnishing', 'Ameublement', [['any', 'Indifférent'], ['preferUnfurnished', 'Non meublé de préférence'], ['unfurnished', 'Non meublé exigé'], ['furnished', 'Meublé exigé']]) +
     select('parking', 'Stationnement minimal', [['any', 'Indifférent'], ['space', 'Place de stationnement'], ['garage', 'Garage'], ['closed', 'Box fermé']]) +
+    select('condition', 'État minimal du logement', [['any','Indifférent'],['good','Bon état'],['renovated','Rénové ou neuf']]) +
+    numberField('maxCommuteMinutes', 'Durée maximale du trajet (min)', c.maxCommuteMinutes, 1, 'data-criterion="maxCommuteMinutes" max="1440" placeholder="Indifférente"') +
     select('maxDpe', 'Pire classe DPE acceptée', [['', 'Indifférente'], ...Array.from('ABCDEFG', grade => [grade, grade])]) +
     numberField('elevatorFromFloor', 'Ascenseur exigé à partir de l’étage', c.elevatorFromFloor, 1, 'data-criterion="elevatorFromFloor" placeholder="Indifférent"') +
     '</div></div>' +
@@ -1353,10 +1448,16 @@ function settings() {
       numberField(minimum, label + ' (m)', c[minimum], 0.1, 'data-criterion="' + minimum + '" max="30" placeholder="Au choix"', 0.01)
     ).join('') + '</div></div>' +
     '<div class="form-section"><fieldset class="amenities"><legend>Équipements et préférences</legend>' +
-    '<p class="desc">Les éléments annoncés améliorent le classement. Une information manquante reste à confirmer.</p>' +
-    '<div class="checks">' + Object.entries(amenityLabels).map(([key, title]) =>
-      '<label class="check"><input type="checkbox" data-amenity="' + key + '"' + (c.amenities.includes(key) ? ' checked' : '') +
-      '> ' + title + '</label>').join('') + '</div></fieldset></div>' +
+    '<p class="desc">Une exigence incompatible écarte le logement. Une préférence documentée améliore sa note.</p>' +
+    '<div class="form-grid profile-grid">' + Object.entries(amenityLabels).map(([key, title]) =>
+      '<label class="form-field"><span>' + title + '</span><select data-amenity="' + key + '">' +
+      options([['any','Indifférent'],['prefer','Souhaité'],['require','Exigé']], c.requiredAmenities.includes(key) ? 'require' : c.amenities.includes(key) ? 'prefer' : 'any') +
+      '</select></label>').join('') + '</div></fieldset></div>' +
+    '<div class="form-section"><h2>Poids dans la note</h2><label class="check"><input type="checkbox" id="custom-weights" ' +
+    (c.rankingWeights ? 'checked' : '') + '> Personnaliser la pondération</label><p class="hint">Répartissez 100 points entre les trois critères. Le budget doit recevoir au moins un point.</p>' +
+    '<div class="form-grid profile-grid" id="ranking-fields" ' + (c.rankingWeights ? '' : 'hidden') + '>' +
+    [['budget','Budget',30],['requirements','Exigences',55],['preferences','Préférences',15]].map(([key,label,initial]) =>
+      numberField('weight-' + key, label + ' (%)', c.rankingWeights?.[key] ?? initial, key === 'budget' ? 1 : 0, 'max="100" data-weight="' + key + '"')).join('') + '</div></div>' +
     '<div class="form-section form-foot"><button class="primary" type="submit" ' + (ui.pendingSettings ? 'disabled' : '') + '>' +
     (ui.pendingSettings ? 'Enregistrement…' : 'Enregistrer mon profil') +
     '</button><span class="hint" id="settings-feedback" role="status">' + (d.dirty ? 'Modifications en attente.' : '') +
@@ -1378,6 +1479,11 @@ async function saveSettings() {
     feedback.textContent =
       'Le plafond doit être au moins égal au budget cible, avec des montants entiers entre 1 et 20 000 €.';
     $('#budgetMax').focus();
+    return;
+  }
+  if (d.criteria.rankingWeights && Object.values(d.criteria.rankingWeights).reduce((a,b) => a+b, 0) !== 100) {
+    feedback.textContent = 'La somme des pondérations doit être égale à 100.';
+    $('#weight-budget').focus();
     return;
   }
   const geoError = window.RadarCommunes.validation(d.geography);
@@ -1457,6 +1563,7 @@ function showDetail(id) {
       (numeric(r.confidence) ? String(r.confidence) : 'Non établie');
   const facts = [
     ['Référence', r.id],
+    ...(plain(r.source) ? [['Éditeur', r.source + (r.checkedAt ? ' · consulté le ' + formatDate(r.checkedAt, true) : '')]] : []),
     ['Commune', r.city || 'Non renseignée'],
     ['Durée de location', leaseLabels[listingLeasePeriod(r)]],
     ...(r.leaseEvidence ? [['Mention dans l’annonce', r.leaseEvidence]] : []),
@@ -1492,6 +1599,8 @@ function showDetail(id) {
         ? String(r.floor)
         : 'Non renseigné',
     ],
+    ['État du logement', ({good:'Bon état',renovated:'Rénové ou neuf',needsWork:'Travaux à prévoir'})[r.condition] || 'À confirmer'],
+    ['Durée du trajet', numeric(r.commuteMinutes) ? r.commuteMinutes + ' min' : 'À confirmer'],
     ['Première observation', formatDate(r.firstSeenAt)],
     ['Dernier relevé enregistré', formatDate(r.seenAt)],
   ];
@@ -1566,11 +1675,14 @@ function showDetail(id) {
     (r.origin === 'baseline' ? 'Archive' : r.origin === 'manual' ? 'Saisie personnelle' : 'Recherche de veille') +
     '</p><h2 id="dialog-title" tabindex="-1">' +
     safe(r.title || 'Annonce sans titre') +
-    '</h2>' +
+    '</h2>' + (window.RadarAnalysis.photoUrl(r) ? '<img class="listing-photo" alt="' + safe('Photo de ' + (r.title || 'l’annonce')) +
+      '" src="' + safe(window.RadarAnalysis.photoUrl(r)) + '">' : '') +
     chip(r.status, 'home') +
     '<dl>' +
     facts.map(([key, value]) => '<dt>' + safe(key) + '</dt><dd>' + safe(value) + '</dd>').join('') +
     '</dl>' +
+    '<section data-visit-guide="' + safe(r.id) + '"></section>' +
+    window.RadarAnalysis.detail(r, {safe, money}) +
     matchDetail(r.match) +
     garageDetail(r, ui.data.settings.criteria || {}) +
     commuteDetails +
@@ -1591,6 +1703,8 @@ function showDetail(id) {
         icon('open') +
         'Ouvrir l’annonce</a></p>'
       : '');
+  window.RadarVisitGuide?.mount($('#dialog-content [data-visit-guide]'), r.id);
+  window.RadarAnalysis.loadHistory($('#dialog-content'), r.id, api, safe, money, formatDate);
   window.RadarFollowup?.mount($('#dialog-content'), r, async (id, payload) => {
     const saved = await api('/api/listings/' + encodeURIComponent(id) + '/followup', 'PUT', payload);
     const current = ui.data.listings.find(row => row.id === id);
@@ -1647,6 +1761,10 @@ function exportCsv() {
     'À confirmer',
     'Incompatibilités',
     'Dernier relevé',
+    'Éditeur',
+    'Date de consultation',
+    'Coût mensuel estimé après aides et déplacements (€)',
+    'Postes à confirmer',
     'Lien',
   ];
   const sanitized = (v) => {
@@ -1679,6 +1797,10 @@ function exportCsv() {
       list(r.match?.missing).join(' · '),
       list(r.match?.conflicts).join(' · '),
       r.seenAt,
+      r.source ?? '',
+      r.checkedAt ?? '',
+      r.monthlyCost?.total ?? '',
+      list(r.monthlyCost?.missing).join(' · '),
       webUrl(r.url),
     ]),
   ];
@@ -1715,8 +1837,15 @@ function render() {
   }
   const route = currentPage();
   document.title = pages[route][0] + ' · Radar logement';
-  view.innerHTML = { veille: dashboard, dossier: baseline, journal, reglages: settings }[route]();
+  view.innerHTML = { veille: dashboard, carte: mapPage, dossier: baseline, journal, reglages: settings }[route]();
+  if (route === 'carte') mountAtlas();
   if (route === 'reglages') window.RadarCommunes.mount($('#geo-picker'), draftSettings().geography, api, markDirty, safe);
+  if (route === 'journal') {
+    for (const entry of view.querySelectorAll('details[data-run][open]')) {
+      const run = latestRuns().find(item => String(item.id) === entry.dataset.run);
+      if (run) window.RadarProgress.mount(entry.querySelector('[data-task-progress]'), run, safe);
+    }
+  }
   paintResults();
   if (focusedId && wasInMain && !focused.isConnected) {
     const next = document.getElementById(focusedId);
@@ -1764,6 +1893,7 @@ document.addEventListener('input', (event) => {
 });
 document.addEventListener('change', (event) => {
   const t = event.target;
+  if (t.id === 'atlas-center') { ui.mapCenter = t.value; render(); }
   if (t.matches('select[data-filter]')) setFilter(t);
   if (t.matches('[data-criterion]')) {
     const key = t.dataset.criterion;
@@ -1771,11 +1901,19 @@ document.addEventListener('change', (event) => {
     draftSettings().criteria[key] = value;
     markDirty();
   }
+  if (t.id === 'custom-weights' || t.matches('[data-weight]')) {
+    const enabled = $('#custom-weights').checked;
+    $('#ranking-fields').hidden = !enabled;
+    draftSettings().criteria.rankingWeights = enabled ? Object.fromEntries([...document.querySelectorAll('[data-weight]')].
+      map(input => [input.dataset.weight, Number(input.value)])) : null;
+    markDirty();
+  }
   if (t.matches('[data-amenity]')) {
-    const selected = new Set(draftSettings().criteria.amenities);
-    if (t.checked) selected.add(t.dataset.amenity);
-    else selected.delete(t.dataset.amenity);
-    draftSettings().criteria.amenities = [...selected];
+    const c = draftSettings().criteria, key = t.dataset.amenity;
+    c.amenities = c.amenities.filter(v => v !== key);
+    c.requiredAmenities = c.requiredAmenities.filter(v => v !== key);
+    if (t.value === 'prefer') c.amenities.push(key);
+    if (t.value === 'require') c.requiredAmenities.push(key);
     markDirty();
   }
 });
@@ -1789,6 +1927,7 @@ document.addEventListener(
   'toggle',
   (event) => {
     const t = event.target;
+    if (t.matches?.('details[data-advanced]') && t.isConnected) filters[t.dataset.advanced].expanded = t.open;
     if (t.matches?.('details[data-diagnostic]') && t.isConnected) {
       if (t.open) ui.openDiagnostics.add(t.dataset.diagnostic);
       else ui.openDiagnostics.delete(t.dataset.diagnostic);
@@ -1798,8 +1937,10 @@ document.addEventListener(
         ui.openHistory.add(t.dataset.run);
         const run = latestRuns().find(item => String(item.id) === t.dataset.run);
         const body = t.querySelector('[data-coverage-body]'), leads = t.querySelector('[data-leads-body]');
+        const progress = t.querySelector('[data-task-progress]');
+        if (run && progress && !progress.childElementCount) window.RadarProgress.mount(progress, run, safe);
         if (run && body && !body.childElementCount) body.innerHTML = coverageTable(run);
-        if (run && leads && !leads.childElementCount) leads.innerHTML = manualLeads(run);
+        if (run && leads && !leads.childElementCount) leads.innerHTML = manualLeads(run) + catalogueLinks(run);
       } else ui.openHistory.delete(t.dataset.run);
     }
   },
@@ -1815,7 +1956,7 @@ document.addEventListener('click', (event) => {
     const body = target.closest('[data-leads-body]');
     ui.leadPages.set(key, Number(target.dataset.leadPage));
     ui.openDiagnostics.add(key + '/a-ouvrir');
-    body.innerHTML = manualLeads(run);
+    body.innerHTML = manualLeads(run) + catalogueLinks(run);
     body.querySelector('.manual-leads a')?.focus();
     return;
   }

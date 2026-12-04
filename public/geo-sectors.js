@@ -40,7 +40,7 @@
       const previousFocus = panel.contains(document.activeElement) ? document.activeElement?.dataset?.groupCode : '';
       const active = model.active;
       const nearbyKey = active?.code ? 'near:' + active.code : '';
-      const varProfile = !model.areas.length || model.areas.some(area => area.department === '83');
+      const varProfile = model.areas.some(area => area.department === '83');
       let sectors = [];
       let error = false;
       if (varProfile) {

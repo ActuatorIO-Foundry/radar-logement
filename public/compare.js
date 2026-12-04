@@ -57,6 +57,8 @@
   }
 
   function budget(row) {
+    if (row.monthlyCost) return Number.isFinite(row.monthlyCost.housing) && Number.isFinite(row.monthlyCost.parking) ?
+      euro.format(row.monthlyCost.housing + row.monthlyCost.parking) + ' / mois' : 'Total à confirmer';
     if (row.priceBasis !== 'CC' || !Number.isFinite(row.price)) return 'Total à confirmer';
     if (row.scoreMode !== 'profile' && row.parkingIncluded === false && !Number.isFinite(row.garageExtra)) {
       return 'Total à confirmer';
@@ -99,7 +101,11 @@
     ['Commune', row => row.city || unknown],
     ['Type de bien', row => ({apartment: 'Appartement', house: 'Maison'})[row.propertyType] || unknown],
     ['Loyer affiché', advertisedRent],
-    ['Total mensuel pour le profil', budget],
+    ['Loyer CC et stationnement', budget],
+    ['Coût mensuel après aides et déplacements', row => Number.isFinite(row.monthlyCost?.total) ? euro.format(row.monthlyCost.total) : 'À compléter'],
+    ['Éléments du coût à compléter', row => row.monthlyCost?.missing?.join(', ') || (Number.isFinite(row.monthlyCost?.total) ? 'Aucun' : 'Non évalué')],
+    ['Trajet (minutes)', row => Number.isFinite(row.commuteMinutes) ? String(row.commuteMinutes) : unknown],
+    ['État', row => ({good:'Bon état',renovated:'Rénové ou neuf',needsWork:'Travaux à prévoir'})[row.condition] || unknown],
     ['Surface', row => Number.isFinite(row.area) ? number.format(row.area) + ' m²' : unknown],
     ['Pièces principales', row => Number.isFinite(row.rooms) ? String(row.rooms) : unknown],
     ['Chambres', row => Number.isFinite(row.bedrooms) ? String(row.bedrooms) : unknown],
@@ -122,6 +128,8 @@
     ['Préférences', row => listCell(row.match?.preferences, 'Aucune demandée')],
     ['Provenance', row => origins[row.origin] || unknown],
     ['Publication', published],
+    ['Éditeur', row => row.source || unknown],
+    ['Date de consultation', row => row.checkedAt ? formatDate(row.checkedAt, true) : unknown],
     ['Source', sourceLink],
   ];
 

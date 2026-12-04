@@ -37,6 +37,25 @@
         </div>
       </div>
       <details class="form-section">
+        <summary>Coût, trajet et état du bien</summary><div class="form-grid">
+          <label class="form-field"><span>Charges mensuelles (€)</span><input name="charges" type="number" step="0.01" min="0"></label>
+          <label class="form-field"><span>Stationnement compris dans le loyer</span><select name="parkingIncluded">
+            <option value="">À confirmer</option><option value="yes">Oui</option><option value="no">En supplément</option></select></label>
+          <label class="form-field"><span>Supplément de stationnement (€ / mois)</span><input name="garageExtra" type="number" step="0.01" min="0"></label>
+          <label class="form-field"><span>Déplacements mensuels depuis ce logement (€)</span>
+            <input name="monthlyTravel" type="number" step="0.01" min="0" placeholder="Estimation du profil"></label>
+          <label class="form-field"><span>Durée du trajet (min)</span><input name="commuteMinutes" type="number" step="1" min="0" max="1440"></label>
+          <label class="form-field"><span>État du logement</span><select name="condition">
+            <option value="">À confirmer</option><option value="good">Bon état</option>
+            <option value="renovated">Rénové ou neuf</option><option value="needsWork">Travaux à prévoir</option></select></label>
+        </div></details>
+      <details class="form-section">
+        <summary>Photo du logement</summary>
+        <label class="form-field"><span>Choisir une image locale (JPEG, PNG ou WebP)</span>
+          <input type="file" data-photo accept="image/jpeg,image/png,image/webp"></label>
+        <label class="check"><input type="checkbox" data-photo-rights> Je possède les droits ou l’autorisation d’utiliser cette photo.</label>
+      </details>
+      <details class="form-section">
         <summary>Dimensions du garage</summary>
         <p class="hint">Indiquez les mesures connues. La pente de la rampe et l’espace de manœuvre se vérifient en visite.</p>
         <div class="form-grid">
@@ -78,6 +97,28 @@
     </form>`;
   document.body.append(dialog);
 
+  async function jpegPhoto(file) {
+    if (!['image/jpeg','image/webp','image/png'].includes(file.type) || file.size > 12 * 1024 * 1024) {
+      throw new Error('Choisissez une photo JPEG, PNG ou WebP de moins de 12 Mo.');
+    }
+    let image;
+    try {
+      try { image = await createImageBitmap(file); } catch { throw new Error('Image illisible. Choisissez une autre photo.'); }
+      const canvas = document.createElement('canvas');
+      let ratio = Math.min(1, 960 / Math.max(image.width, image.height));
+      for (let attempt = 0; attempt < 6; attempt++, ratio *= 0.75) {
+        canvas.width = Math.max(1, Math.round(image.width * ratio));
+        canvas.height = Math.max(1, Math.round(image.height * ratio));
+        const context = canvas.getContext('2d');
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const data = canvas.toDataURL('image/jpeg', 0.78);
+        if (data.startsWith('data:image/jpeg;base64,') && data.length - 23 <= 204800) return data;
+      }
+      throw new Error('La photo reste trop grande. Choisissez une image plus petite.');
+    } finally { image?.close(); }
+  }
   const form = dialog.querySelector('form');
   const submit = form.querySelector('[type=submit]');
   const error = form.querySelector('[data-error]');
@@ -99,6 +140,9 @@
     }
     if (!payload.elevator) delete payload.elevator;
     else payload.elevator = payload.elevator === 'yes';
+    if (!payload.parkingIncluded) delete payload.parkingIncluded;
+    else payload.parkingIncluded = payload.parkingIncluded === 'yes';
+    if (!payload.condition) delete payload.condition;
     const amenities = {};
     for (const { name } of form.querySelectorAll('[data-equipment]')) {
       if (payload[name]) amenities[name] = payload[name] === 'yes';
@@ -109,6 +153,12 @@
     submit.disabled = true;
     error.textContent = '';
     try {
+      const file = form.querySelector('[data-photo]').files[0];
+      if (file) {
+        if (!form.querySelector('[data-photo-rights]').checked) throw new Error('Confirmez votre autorisation pour joindre la photo.');
+        payload.photoData = await jpegPhoto(file);
+        payload.photoAuthorized = true;
+      }
       const response = await fetch('/api/listings/manual', {
         method: 'POST', credentials: 'same-origin',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },

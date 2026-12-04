@@ -17,7 +17,7 @@ GARAGE_MEASURES = {"garageLength": "la longueur intérieure du garage",
                   "garageWidth": "la largeur intérieure du garage",
                   "garageDoorWidth": "la largeur utile de la porte du garage"}
 FIELDS = {"title", "city", "url", "price", "priceBasis", "area", "bedrooms", "floor", "propertyType", "rooms", "amenities",
-          "photoData", "photoAuthorized", "garage", "charges", "parkingIncluded", "garageExtra", "commuteMinutes", "condition", "lease", "availableFrom", "text", "dpe", "furnishing", "elevator", *GARAGE_MEASURES}
+          "photoData", "photoAuthorized", "garage", "charges", "parkingIncluded", "garageExtra", "commuteMinutes", "monthlyTravel", "condition", "lease", "availableFrom", "text", "dpe", "furnishing", "elevator", *GARAGE_MEASURES}
 
 
 def _text(payload, key, label, maximum, required=False):
@@ -120,6 +120,7 @@ def _listing(payload):
         "price": price if basis == "CC" else None, "priceBasis": basis, "charges": charges,
         "condition": _choice(payload, "condition", ("needsWork", "good", "renovated")),
         "commuteMinutes": _number(payload, "commuteMinutes", "le trajet", minimum=0, maximum=1440, integer=True),
+        "monthlyTravel": _number(payload, "monthlyTravel", "les déplacements mensuels", minimum=0, maximum=1_000_000),
         "parkingIncluded": parking_included, "garageExtra": extra,
         "propertyType": _choice(payload, "propertyType", PROPERTY_TYPES),
         "rooms": _number(payload, "rooms", "les pièces principales", minimum=1, maximum=100, integer=True),

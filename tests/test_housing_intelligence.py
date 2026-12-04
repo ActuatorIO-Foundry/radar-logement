@@ -1,11 +1,13 @@
 """Public profile, listing and history behavior for deterministic housing analysis."""
+import base64
 import tempfile
 import unittest
+from pathlib import Path
 
 from radar.manual import add_manual
-from radar.pipeline import assess_listing
+from radar.pipeline import assess_listing, fresh_facts, observation
 from radar.seed import default_settings
-from radar.store import Store
+from radar.store import Store, encode
 
 
 class HousingIntelligenceTests(unittest.TestCase):
@@ -74,8 +76,6 @@ class HousingIntelligenceTests(unittest.TestCase):
             reopened.listing_history("L")
 
     def test_only_authorized_local_jpeg_is_stored_and_private_metadata_is_removed(self):
-        import base64
-        from pathlib import Path
         jpeg = (Path(__file__).parent / "fixtures" / "manual-photo.jpg").read_bytes()
         uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
         for photo, consent in ((uri, False), ("https://photo.example/external", True),
@@ -91,7 +91,6 @@ class HousingIntelligenceTests(unittest.TestCase):
         self.assertNotIn(b"Exif", stored)
 
     def test_collection_reads_explicit_monthly_charges_and_condition_only(self):
-        from radar.pipeline import fresh_facts, observation
         self.assertTrue(fresh_facts({"text": "Garage fermé inclus dans le loyer."})["parkingIncluded"])
         for text in ("Garage non inclus dans le loyer.", "Garage inclus dans le loyer ?",
                      "Garage inclus dans le loyer. Garage en supplément."):
@@ -107,7 +106,6 @@ class HousingIntelligenceTests(unittest.TestCase):
             self.assertNotIn("condition", fresh_facts({"text": text}))
 
     def test_existing_profile_and_known_quote_migrate_without_fabricated_earlier_events(self):
-        from radar.store import encode
         profile = self.store.update_settings({"geoAreas": [{"code": "59350", "radiusKm": 0}]})
         area = profile["geoAreas"][0]
         area.pop("lat")
@@ -149,3 +147,9 @@ class HousingIntelligenceTests(unittest.TestCase):
         self.store.save_listing(row)
         self.store.save_listing({**row, "checkedAt": "2026-03-02T10:00:00Z", "listedPrice": 640, "priceBasis": "HC"})
         self.assertEqual([e["kind"] for e in self.store.listing_history("L")], ["observed", "firstSeen"])
+
+    def test_listing_specific_travel_cost_uses_zero_and_profile_fallback(self):
+        self.store.update_settings({"criteria": {"monthlyAid": 0, "monthlyTravel": 55}})
+        first, _ = add_manual(self.store, {**self.base, "price": 640, "priceBasis": "CC", "monthlyTravel": 0})
+        second, _ = add_manual(self.store, {**self.base, "url": self.base["url"] + "b", "price": 625, "priceBasis": "CC"})
+        self.assertEqual((first["monthlyCost"]["total"], second["monthlyCost"]["total"]), (640, 680))
