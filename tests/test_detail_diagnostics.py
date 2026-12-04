@@ -56,14 +56,14 @@ class DetailDiagnosticsTests(unittest.TestCase):
         with patch.object(discover, "read_page", return_value=Reply(url, 200, {}, "<script>hydrate()</script>")):
             empty = discover.inspect_listing(url)
         self.assertEqual((empty["outcome"], empty["siteError"]), ("unverified", True))
-        with patch.object(discover, "read_page") as read:
+        with patch.object(public_http, "_request") as read:
             manual = discover.inspect_listing("https://www.leboncoin.fr/ad/locations/999")
         read.assert_not_called()
         self.assertEqual((manual["outcome"], manual["siteError"]), ("blocked", False))
 
     def test_unrepresentable_host_delay_does_not_send_a_request_or_cache_a_robots_error(self):
-        url = "https://www.orpi.com/annonce-location-appartement-toulon-exemple/"
-        host = "www.orpi.com"
+        url = "https://www.dufour.immo/immobilier/exemple-location-fr_LA00000000.htm"
+        host = "www.dufour.immo"
         with patch.dict(public_http._CACHE, clear=True), patch.dict(public_http._NEXT, {host: float('inf')}), \
                 patch.object(public_http.time, "monotonic", return_value=0), patch.object(public_http, "_connection") as connect:
             row = discover.inspect_listing(url)
@@ -89,7 +89,7 @@ class DetailDiagnosticsTests(unittest.TestCase):
         self.assertTrue(any("Lecture différée" in w for w in warnings))
 
     def test_catalogue_delay_before_first_request_and_after_redirect_or_pagination(self):
-        url = "https://www.orpi.com/location-immobiliere-toulon/louer-appartement/"
+        url = "https://www.fides-immobilier.com/location-la-seyne-sur-mer/"
         second = url + "?page=2"
         first_page = Reply(url, 200, {"Content-Type": "text/html"},
                            f'<h1>Locations à Toulon</h1><a rel="next" href="{second}">Suite</a>')

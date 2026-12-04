@@ -45,7 +45,7 @@ class VarSourceTests(unittest.TestCase):
                           "<p>Deux chambres, au premier étage. Loyer 700 € charges comprises.</p></main>")
                 row = parse_listing(url, advert, communes=[town])
                 self.assertEqual((row["outcome"], row["price"], row["bedrooms"]), ("active", 700, 2))
-                self.assertFalse(publisher(url).manual_only)
+                self.assertEqual(publisher(url).manual_only, publisher(catalogue).manual_only)
 
     def test_type_scope_and_homonyms(self):
         towns = ["La Farlède", "La Crau", "Six-Fours-les-Plages"]

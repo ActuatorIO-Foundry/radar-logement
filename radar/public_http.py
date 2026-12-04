@@ -7,11 +7,15 @@ import socket
 import ssl
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, unquote, unquote_to_bytes, urljoin, urlsplit, urlunsplit
 from urllib.request import getproxies, proxy_bypass
 
+from .adapters import crous
+from .source_access import access_for
 from .sources import HOSTS
 
 AGENT = "LogementRadar"
@@ -24,6 +28,23 @@ _ROBOT_LOCKS = {host: threading.Lock() for host in HOSTS}
 _NEXT = {}
 _CACHE = {}
 _CONTEXT = ssl.create_default_context()
+_PACING = ContextVar("radar_origin_pacing", default=None)
+
+
+@contextmanager
+def persist_pacing(store):
+    token = _PACING.set(store)
+    try:
+        yield
+    finally:
+        _PACING.reset(token)
+
+
+def _delay_origin(host, delay):
+    _NEXT[host] = max(_NEXT.get(host, 0), time.monotonic() + delay)
+    if store := _PACING.get():
+        store.defer_origin(host, time.time() + delay)
+
 
 
 class AccessError(Exception):
@@ -32,6 +53,10 @@ class AccessError(Exception):
         self.outcome = outcome
         self.status = status
         self.url = url
+
+
+class SourceRestricted(AccessError):
+    """Publisher policy disallows fetching before a request is attempted."""
 
 
 class ReadDeferred(AccessError):
@@ -48,14 +73,22 @@ def safe_url(url):
         p = urlsplit(url)
         if p.scheme != "https" or p.username is not None or p.password is not None or p.port not in (443, None) or p.hostname not in HOSTS:
             raise AccessError("Hôte, protocole ou port hors périmètre.")
-        source = HOSTS[p.hostname]
-        if source.manual_only:
-            raise AccessError(f"{source.name} se consulte manuellement. Vous pouvez ajouter l’annonce dans Radar.", "blocked")
         if re.search(r"[\x00-\x1f\\\x7f]", unquote(p.path + p.query)) or ".." in unquote(p.path).split("/"):
             raise AccessError("Chemin invalide.")
     except ValueError as exc:
         raise AccessError("Adresse invalide.") from exc
     return urlunsplit(("https", p.hostname, quote(p.path or "/", safe="/%:@!$&'()*+,;=-._~"), quote(p.query, safe="=&;%+:@/?,$!()'*-._~"), ""))
+
+
+def network_url(url: str) -> str:
+    """Apply the publisher's policy before a network operation, including redirected hops."""
+    target = safe_url(url)
+    source = HOSTS[urlsplit(target).hostname]
+    policy = access_for(source.domain)
+    if policy.mode == "manual" or (policy.mode == "nonprofit" and not crous.request_permitted(target)):
+        raise SourceRestricted(f"{source.name} se consulte manuellement. {policy.reason} "
+                          "Vous pouvez ajouter l’annonce dans Radar.", "blocked")
+    return target
 
 
 def _addresses(host):
@@ -134,7 +167,7 @@ def _transport_error(exc):
 
 def check_source_connection(host):
     """Check the same HTTPS route used by the collector without fetching a page."""
-    target = urlsplit(safe_url(f"https://{host}/")).hostname
+    target = urlsplit(network_url(f"https://{host}/")).hostname
     conn = _connection(target)
     try:
         conn.connect()
@@ -164,10 +197,12 @@ def _retry_after(value):
 
 
 def _request(url, limit, delay=0.35):
-    p = urlsplit(safe_url(url))
+    p = urlsplit(network_url(url))
     host = p.hostname
     with _LOCKS[host]:
         pause = _NEXT.get(host, 0) - time.monotonic()
+        if store := _PACING.get():
+            pause = max(pause, store.origin_deadline(host) - time.time())
         if pause > threading.TIMEOUT_MAX:
             raise ReadDeferred(f"Lecture différée sur {host}. Le délai demandé dépasse la durée programmable.")
         if pause > 0:
@@ -201,7 +236,7 @@ def _request(url, limit, delay=0.35):
         except (OSError, http.client.HTTPException) as exc:
             raise _transport_error(exc) from None
         finally:
-            _NEXT[host] = time.monotonic() + delay
+            _delay_origin(host, delay)
             conn.close()
 
 
@@ -294,6 +329,11 @@ def _rules(host):
                     raise AccessError("robots.txt renvoie une page HTML ; parcours suspendu.", "blocked")
                 else:
                     result = Rules(r.body)
+                    # robots.txt was itself a request to this origin. Apply the
+                    # newly advertised spacing before the first content request.
+                    if result.delay > 0.35:
+                        with _LOCKS[host]:
+                            _delay_origin(host, result.delay)
             except ReadDeferred:
                 # The host clock determines the next attempt; a cooldown is not a robots.txt error.
                 raise
@@ -306,7 +346,7 @@ def _rules(host):
 
 
 def read_page(url):
-    url = safe_url(url)
+    url = network_url(url)
     visited = set()
     for _ in range(5):
         if url in visited:
@@ -334,7 +374,7 @@ def read_page(url):
             location = reply.headers.get("Location")
             if not location:
                 raise AccessError("Redirection sans cible.")
-            url = safe_url(urljoin(url, location))
+            url = network_url(urljoin(url, location))
             continue
         if reply.status in (401, 403, 429, 451):
             raise AccessError(f"HTTP {reply.status} ; accès refusé ou limité.", "blocked")

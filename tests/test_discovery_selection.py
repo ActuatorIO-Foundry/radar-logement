@@ -118,7 +118,7 @@ class DiscoverySelectionTests(unittest.TestCase):
                    "url": "https://agence.example/location/2", "listedPrice": 720, "priceBasis": "CC",
                    "garage": "space", "parkingIncluded": True, "bedrooms": 2, "notes": "Visite vendredi", "status": "excluded"}
             run = store.create_run()
-            store.recover()
+            store.update_run(run["id"], lambda row: row.update(status="completed"))
             history = store.get_run(run["id"])
             with store.connection() as db:
                 db.execute("DELETE FROM meta WHERE key='profileScoringVersion'")

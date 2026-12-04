@@ -27,6 +27,7 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 from radar import __version__
+from radar.task_queue import CollectionQueue
 from radar.followup import with_followups, update_followup
 from radar.store import AlreadyRunning, Store, encode, now
 ROOT = Path(__file__).resolve().parent
@@ -145,6 +146,7 @@ class Radar:
         self.store, self.token, self.local = (store, token, local)
         self.pipeline, self.discover, self.inspect = (pipeline, discover, inspect)
         self.session_secret = secrets.token_bytes(32)
+        self.active_queue = None
 
     def issue_cookie(self):
         expiry = str(int(time.time()) + 12 * 3600)
@@ -170,33 +172,50 @@ class Radar:
             return False
 
     def start(self):
-        item = self.store.create_run()
+        return self._launch(self.store.create_run())
 
+    def resume(self):
+        # Called once, after acquiring the exclusive database-directory lock.
+        item = self.store.resumable_run()
+        if item:
+            self.store.event(item['id'], 'Reprise', 'running',
+                             'Reprise du périmètre enregistré et des lectures en attente.')
+            return self._launch(item)
+
+    def with_progress(self, item):
+        queue = self.active_queue
+        if item and item['status'] in ('queued', 'running') and queue and queue.run_id == item['id']:
+            item['taskProgress'] = queue.progress()
+        return item
+
+    def recent_runs(self):
+        return [self.with_progress(item) for item in self.store.runs()]
+
+    def _launch(self, item):
         def work():
             rid = item['id']
             try:
                 self.store.update_run(rid, lambda r: r.update(status='running'))
-                settings = dict(item['settings'], _recentChecks=self.store.recent_checks())
+                queue = CollectionQueue(self.store.path, rid)
+                self.active_queue = queue
+                staged = []
+                settings = dict(item['settings'], _recentChecks=self.store.recent_checks(),
+                                _taskQueue=queue, _stageListing=lambda row, change: staged.append((row, change)))
                 settings['_saveCoverage'] = lambda rows, errors: self.store.update_run(
                     rid, lambda r: r.update(coverage=rows, siteErrors=errors, siteErrorsPartial=True))
-                stats = self.pipeline(settings, self.store.listings(), self.discover, self.inspect, lambda name, status, detail: self.store.event(rid, name, status, detail), self.store.save_listing)
+                stats = self.pipeline(settings, self.store.listings(), self.discover, self.inspect,
+                                      lambda name, status, detail: self.store.event(rid, name, status, detail),
+                                      self.store.save_listing)
                 status = stats.get('status') or ('partial' if stats.get('failures') else 'completed')
                 if status not in ('completed', 'partial', 'failed'):
                     raise ValueError('Statut de sortie de recherche incorrect.')
-                checked = stats.pop('checkedUrls', [])
-                retired = stats.pop('retiredUrls', [])
-                def finish(record):
-                    record.update(status=status, stats=stats, checkedUrls=checked, retiredUrls=retired,
-                                  finishedAt=now(), error=stats.get('error'))
-                    if 'coverage' in stats:
-                        record.pop('coverage', None)
-                    if 'siteErrors' in stats:
-                        record.pop('siteErrors', None)
-                        record.pop('siteErrorsPartial', None)
-                self.store.update_run(rid, finish)
+                self.store.finish_run(rid, stats, status, staged)
             except Exception:
                 LOG.exception('Échec de la recherche %s', rid)
-                self.store.update_run(rid, lambda r: r.update(status='failed', finishedAt=now(), error='La recherche a échoué. Les étapes terminées sont disponibles dans le journal.'))
+                progress = self.with_progress({'id': rid, 'status': 'running'}).get('taskProgress', [])
+                self.store.update_run(rid, lambda r: r.update(status='failed', finishedAt=now(),
+                    stats={'taskProgress': progress},
+                    error='La recherche a échoué. Les étapes terminées sont disponibles dans le journal.'))
         try:
             threading.Thread(target=work, daemon=True, name='radar-' + item['id'][:8]).start()
         except RuntimeError:
@@ -323,7 +342,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, mac_launcher_zip(app.store.directory, self.server.server_port),
                                   'application/zip', {'Content-Disposition': 'attachment; filename="Relancer-Radar.zip"'})
             if path == '/api/metrics':
-                return self.reply(200, app.store.metrics())
+                metrics = app.store.metrics()
+                app.with_progress(metrics.get('lastRun'))
+                return self.reply(200, metrics)
             if path == '/api/state':
                 listings = with_followups(app.store, app.store.listings())
                 return self.reply(200, {
@@ -331,16 +352,16 @@ class Handler(BaseHTTPRequestHandler):
                     'capabilities': {'clearSearch': True},
                     'baselineDate': app.store.baseline_date(),
                     'listings': listings,
-                    'runs': app.store.runs(),
+                    'runs': app.recent_runs(),
                     'recovery': recovery_options(app),
                     'integrations': {'dashboard': 'Scope', 'metricsUrl': '/api/metrics'}
                 })
             if path == '/api/runs':
-                return self.reply(200, {'runs': app.store.runs()})
+                return self.reply(200, {'runs': app.recent_runs()})
             if path == '/api/settings':
                 return self.reply(200, app.store.settings())
             if re.fullmatch('/api/runs/[a-f0-9]{32}', path):
-                item = app.store.get_run(path.rsplit('/', 1)[1])
+                item = app.with_progress(app.store.get_run(path.rsplit('/', 1)[1]))
                 return self.reply(200 if item else 404, item or {'error': 'Recherche introuvable.'})
             if path == '/' or re.fullmatch('/[\\w.-]+\\.(?:css|js|svg|ico|woff2|html)', path):
                 file = ROOT / 'public' / ('index.html' if path == '/' else path[1:])
@@ -416,7 +437,7 @@ def main():
         store = Store(loc, load_baseline(), default_settings())
         app = Radar(store, token, local, run, discover, inspect_listing)
         with RadarHTTPServer((opts.host, opts.port), functools.partial(Handler, app=app)) as http:
-            store.recover()
+            app.resume()
             url = f'http://127.0.0.1:{http.server_port}/'
             print(f'Radar logement · {url}\nDonnées : {loc.resolve()}\nCtrl+C pour arrêter.', flush=True)
             if opts.open:

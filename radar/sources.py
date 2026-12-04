@@ -5,6 +5,7 @@ import re
 import unicodedata
 from urllib.parse import urlsplit
 
+from .source_access import access_for
 from . import localities
 
 def fold(value):
@@ -116,8 +117,11 @@ class Publisher:
     name: str
     domain: str
     detail: str
-    manual_only: bool = False
     rental_title_required: bool = False
+
+    @property
+    def manual_only(self) -> bool:
+        return access_for(self.domain).mode == "manual"
 
 
 # An exact domain (and its www alias) is used. New publishers require explicit review.
@@ -126,7 +130,10 @@ _LOCAL_RENTAL = rf"/location/\d+-[\w-]+/{_DWELLING}/\d+-[\w-]+/?$"
 _DEPARTMENTAL_RENTAL = rf"/location/\d+-[\w-]+/\d+-[\w-]+/\d+-{_DWELLING}/[\w-]+/\d+-[\w-]+/?$"
 _TYPED_HTM = rf"/location/{_DWELLING}-[\w-]+/[\w-]+\.htm$"
 _NUMBERED_PROPERTY = r"/\d+-[\w-]+\.html$"
+CROUS = Publisher("Les Crous · logement étudiant", "trouverunlogement.lescrous.fr",
+                  r"/tools/[0-9]+/accommodations/[0-9]+/?$")
 PUBLISHERS = (
+    CROUS,
     Publisher("Beausset Immo", "beausset-immo.com", r"/biens/[^/]+/?$"),
     Publisher("Miralles Immobilier", "miralles-immo.fr", r"/location/[^/]+/[\w-]+\.htm$"),
     Publisher("Consult Méridional", "consult-meridional.com", r"/location/.+/\d+-[^/]+/?$"),
@@ -149,9 +156,9 @@ PUBLISHERS = (
     Publisher("Laforêt", "laforet.com", r"/agence-immobiliere/[^/]+/louer/[^/]+/[^/]+-\d+/?$"),
     Publisher("Citya", "citya.com", r"/annonces/location/(?:appartement|maison)/[^/]+/[^/]+/?$"),
     Publisher("Century 21", "century21.fr", r"/trouver_logement/detail/\d+/?$"),
-    Publisher("SeLoger", "seloger.com", r"/(?:annonce/[^?]+|annonces/locations/.+\.htm)/?$", manual_only=True),
+    Publisher("SeLoger", "seloger.com", r"/(?:annonce/[^?]+|annonces/locations/.+\.htm)/?$"),
     Publisher("Logic-Immo", "logic-immo.com", r"/(?:detail-annonce/location/.+|annonce/.+)/?$"),
-    Publisher("Leboncoin", "leboncoin.fr", r"/ad/locations/\d+/?$", manual_only=True),
+    Publisher("Leboncoin", "leboncoin.fr", r"/ad/locations/\d+/?$"),
     Publisher("Bien’ici", "bienici.com", r"/annonce/location/.+/[^/]+/?$"),
     Publisher("ParuVendu", "paruvendu.fr", r"/immobilier/location/(?:appartement|maison)/[\w-]+/?$"),
     Publisher("PAP", "pap.fr", r"/annonces/[^/]+-r\d+/?$"),

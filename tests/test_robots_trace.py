@@ -5,8 +5,8 @@ from radar import public_http as net
 
 
 class RobotsTraceTests(unittest.TestCase):
-    def test_allowed_orpi_detail_and_its_restricted_redirection_are_distinguished(self):
-        source = "https://www.orpi.com/annonce-location-appartement-toulon-exemple/"
+    def test_allowed_detail_and_its_restricted_redirection_are_distinguished(self):
+        source = "https://www.fides-immobilier.com/annonce-location-appartement-toulon-exemple/"
         rules = net.Rules("User-agent: *\nDisallow: /annonce-*/photos/\nDisallow: /*?*utm\n")
         self.assertTrue(rules.permits("/annonce-location-appartement-toulon-exemple/"))
         with patch.object(net, "_rules", return_value=rules), patch.object(net, "_request") as get:
@@ -22,7 +22,7 @@ class RobotsTraceTests(unittest.TestCase):
         get.assert_called_once_with(source, net.BODY_LIMIT, rules.delay)
 
     def test_query_values_are_not_reproduced_and_decoded_rule_remains_enforced(self):
-        source = "https://www.orpi.com/location-immobiliere-toulon/"
+        source = "https://www.fides-immobilier.com/location-immobiliere-toulon/"
         rules = net.Rules("User-agent: *\nDisallow: /*?*utm\n")
         with patch.object(net, "_rules", return_value=rules), patch.object(net, "_request") as get:
             with self.assertRaises(net.AccessError) as failure:

@@ -46,7 +46,7 @@ class TownCoverage:
         state = info["state"]
         with self.lock:
             for issue in info.get("pageIssues") or [info]:
-                if issue["state"] in CATALOGUE_ERROR_STATES:
+                if issue["state"] in CATALOGUE_ERROR_STATES and issue.get("siteError", True):
                     self._error(issue.get("errorUrl") or url, city, "Catalogue", issue.get("reason") or "Lecture impossible.")
             entry = self.routes.setdefault(url, {})
             if city:

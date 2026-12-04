@@ -46,7 +46,7 @@ class GeographicProfileTests(unittest.TestCase):
         self.assertGreater(len(configured['communes']), 250)
         first = self.store.create_run()
         self.assertEqual(set(first['settings']['zones'][CUSTOM_ZONE]), set(configured['communes']))
-        self.store.recover()
+        self.store.update_run(first["id"], lambda row: row.update(status="completed"))
         reopened = Store(self.store.directory, [], default_settings())
         # An older dashboard can echo the effective list without flattening the radius.
         reopened.update_settings({'communes': configured['communes'], 'budgetMax': 900})

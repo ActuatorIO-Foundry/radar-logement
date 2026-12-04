@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from radar import discover, public_http
+from radar.source_access import AccessPolicy
 from radar.pipeline import run
 from radar.public_http import AccessError, Reply
 from radar.sources import fold
@@ -77,7 +78,8 @@ class CatalogueDiagnosticsTests(unittest.TestCase):
             with self.subTest(redirects=redirects, status=status):
                 replies = [Reply(DETAIL, 301, {"Location": CAT}, "")] if redirects else []
                 replies.append(Reply(CAT if redirects else DETAIL, status, {}, ""))
-                with patch.object(public_http, "_rules", return_value=public_http.Rules("")), \
+                with patch.object(public_http, "access_for", return_value=AccessPolicy("public_facts", None, "Fixture locale")), \
+                        patch.object(public_http, "_rules", return_value=public_http.Rules("")), \
                      patch.object(public_http, "_request", side_effect=replies):
                     self.assertEqual(discover.inspect_listing(DETAIL)["outcome"], expected)
 

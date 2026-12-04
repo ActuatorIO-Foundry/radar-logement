@@ -7,7 +7,7 @@ from radar import public_http as net
 
 class RequestSpacingTests(unittest.TestCase):
     def test_next_page_waits_and_is_requested_after_the_publishers_delay(self):
-        host = 'www.orpi.com'
+        host = 'www.fides-immobilier.com'
         for status, retry_after, expected in [(403, None, 4), (503, None, 4), (429, '12', 12), (429, None, 900)]:
             with self.subTest(status=status, retry_after=retry_after):
                 headers = Message()

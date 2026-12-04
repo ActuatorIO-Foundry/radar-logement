@@ -12,7 +12,7 @@ class LeaseMigrationTests(unittest.TestCase):
             store = Store(directory, [], default_settings())
             settings = store.update_settings({'geoAreas': [{'code': '83069', 'radiusKm': 5}]})
             run = store.create_run()
-            store.recover()
+            store.update_run(run["id"], lambda row: row.update(status="completed"))
             history = store.get_run(run['id'])
             for key in ('leasePeriod', 'moveInBy'):
                 settings['criteria'].pop(key, None)

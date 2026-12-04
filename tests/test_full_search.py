@@ -15,6 +15,7 @@ from radar import localities, public_http
 from radar.discover import discover, inspect_listing
 from radar.pipeline import run
 from radar.seed import default_settings
+from radar.source_access import AccessPolicy
 from radar.sources import catalogues
 from radar.store import Store
 from server import Handler, Radar, RadarHTTPServer
@@ -92,7 +93,11 @@ class FullSearchTest(unittest.TestCase):
                 thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02})
                 thread.start()
                 try:
-                    with patch.dict(public_http._CACHE, clear=True), patch.object(public_http, '_request', new=transport):
+                    # These local pages are owned by the test. Exercise pagination and robots
+                    # independently of the current production terms for the imitated domains.
+                    fixture_policy = AccessPolicy("public_facts", None, "Fixture locale")
+                    with patch.dict(public_http._CACHE, clear=True), patch.object(public_http, '_request', new=transport), \
+                            patch.object(public_http, 'access_for', return_value=fixture_policy):
                         status, receipt = request_json(server.server_port, 'POST', '/api/runs', '{}')
                         self.assertEqual(status, 202)
                         deadline = time.monotonic() + 90

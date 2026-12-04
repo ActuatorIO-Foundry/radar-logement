@@ -392,11 +392,29 @@ class Store:
             item['events'] = (item['events'] + [event])[-100:]
         self.update_run(rid, update)
 
-    def recover(self):
+    def resumable_run(self) -> dict | None:
         with self.connection() as db:
-            active = [r for r, in db.execute("SELECT id FROM runs WHERE status IN ('queued','running')")]
-        for rid in active:
-            self.update_run(rid, lambda r: r.update(status='interrupted', finishedAt=now(), error='Service redémarré pendant la recherche. Les observations déjà enregistrées sont conservées.'))
+            row = db.execute("SELECT payload FROM runs WHERE status IN ('queued','running')").fetchone()
+            return json.loads(row[0]) if row else None
+
+    def finish_run(self, rid: str, stats: dict, status: str, staged: list) -> None:
+        # A forced shutdown commits either the entire publication or none of it.
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for listing, change in staged:
+                if not self.save_listing_in(db, listing):
+                    stats['duplicates'] += 1
+                    if change:
+                        stats[change] -= 1
+            item = json.loads(db.execute('SELECT payload FROM runs WHERE id=?', (rid,)).fetchone()[0])
+            item.update(status=status, stats=stats, checkedUrls=stats.pop('checkedUrls', []),
+                        retiredUrls=stats.pop('retiredUrls', []), finishedAt=now(), error=stats.get('error'))
+            if 'coverage' in stats:
+                item.pop('coverage', None)
+            if 'siteErrors' in stats:
+                item.pop('siteErrors', None)
+                item.pop('siteErrorsPartial', None)
+            db.execute('UPDATE runs SET status=?,payload=? WHERE id=?', (status, encode(item), rid))
 
     def metrics(self):
         listings = self.listings()

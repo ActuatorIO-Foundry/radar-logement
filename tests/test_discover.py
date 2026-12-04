@@ -146,7 +146,7 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertEqual(set(planned), set(towns))
                 self.assertFalse(any(event["name"] == "Périmètre" for event in run["events"]))
                 first_towns.append(planned[0])
-                store.recover()
+                store.update_run(run["id"], lambda row: row.update(status="completed"))
             self.assertEqual(set(first_towns), set(towns))
         early = crawler.catalogues("Est", towns, property_type="apartment")[:6]
         self.assertIn("https://www.lesiteimmo.com/louer/appartement/hyeres-83400", early)

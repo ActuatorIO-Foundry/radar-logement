@@ -5,18 +5,20 @@ import hashlib
 import math
 import re
 import unicodedata
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from threading import Lock
 from urllib.parse import urlsplit
 
 from . import discover as crawler
+from . import adapters
 from . import preferences, lease
 from .analysis import assess_listing
 from .coverage import TownCoverage
 from .discover import PRICE_PARSER_VERSION, discover, inspect_listing, needs_price_recheck
 from .identity import normalize_url
 from .public_http import DNS_FAILURE
-from .sources import city_match, fold as fold_text, manual_lead, selected_city
+from .sources import city_match, fold as fold_text, manual_lead, publisher, selected_city
 from .store import now
 
 UNKNOWN = (None, "", "unknown")
@@ -266,10 +268,12 @@ def changed(old, updated, outcome):
     return False
 
 
-def catalogue_plan(zones, property_type, municipal_owners):
+def catalogue_plan(zones, property_type, municipal_owners, *, criteria=None):
     """Assign a shared agency once; keep a town-specific route with its own zone."""
     catalogues = {zone: dict.fromkeys(crawler.catalogues(zone, cities, property_type=property_type))
                   for zone, cities in zones.items()}
+    if catalogues:
+        catalogues[next(iter(catalogues))].update(dict.fromkeys(adapters.shared_catalogues(criteria or {})))
     town_zones = {city: zone for zone, cities in zones.items() for city in cities}
     assigned = {}
     for zone, urls in catalogues.items():
@@ -286,6 +290,10 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
     allowed = {fold(city): city for city in settings.get("communes", [])}
     zones = {z: [c for c in cities if fold(c) in allowed] for z, cities in settings.get("zones", {}).items()}
     zones = {z: cities for z, cities in zones.items() if cities}
+    assigned = {fold(city) for cities in zones.values() for city in cities}
+    missing = [city for key, city in allowed.items() if key not in assigned]
+    if missing:
+        zones.setdefault("Autres communes", []).extend(missing)
     if not zones:
         stats["error"] = "Aucune commune sélectionnée dans un secteur."
         return stats
@@ -293,36 +301,55 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
     criteria = settings.get("criteria", {})
     property_type = criteria.get("propertyType", "any")
     coverage = TownCoverage(allowed.values(), property_type, settings.get("_saveCoverage"))
-    catalogues = catalogue_plan(zones, property_type, coverage.owners) if discover_fn is discover else {}
+    catalogues = catalogue_plan(zones, property_type, coverage.owners,
+                               criteria=criteria) if discover_fn is discover else {}
+    task_queue = settings.get("_taskQueue")
+    if task_queue:
+        task_queue.plan("catalogue", ((url, coverage.owners.get(url))
+                                      for urls in catalogues.values() for url in urls))
     reads, read_lock = {}, Lock()
 
     def inspect_once(url):
-        # A future lets other zones reuse an in-flight check without holding the
-        # lock during HTTP. Each worker annotates its own copy of the parsed row.
+        # Keep a single result per exact address. Queries and slash variants can
+        # have different permissions, even when they identify the same home.
+        def load():
+            try:
+                if inspect_fn is inspect_listing:
+                    with adapters.access_scope(criteria):
+                        result = inspect_fn(url, communes=settings.get("communes", []))
+                else:
+                    result = inspect_fn(url)
+                if not isinstance(result, dict) or result.get("outcome") not in STATUS:
+                    raise ValueError("Format de réponse inconnu")
+                result = dict(result, url=result.get("url") or url, _readAt=now(),
+                              _selectedCity=selected_city(result.get("city"), allowed))
+                if task_queue:
+                    result.pop("_parsedFacts", None)
+                    if result["outcome"] == "active":
+                        result["_parsedFacts"] = fresh_facts(result, observed_on=result["_readAt"][:10])
+                        result["publisherRefs"] = sorted(publisher_refs(result))
+                    result.pop("text", None)
+                    result.pop("leaseText", None)
+                return result
+            except Exception as exc:
+                return {"outcome": "unverified", "siteError": True, "url": url, "_readAt": now(),
+                        "reason": f"Lecture impossible ({type(exc).__name__})."}
         with read_lock:
-            # Access rules may differ for the slash, query or exact hostname.
             future = reads.get(url)
             first = future is None
             if first:
                 reads[url] = future = Future()
         if first:
             try:
-                if inspect_fn is inspect_listing:
-                    result = inspect_fn(url, communes=settings.get("communes", []))
-                else:
-                    result = inspect_fn(url)
-                if not isinstance(result, dict) or result.get("outcome") not in STATUS:
-                    raise ValueError("Format de réponse inconnu")
-                future.set_result(dict(result, url=result.get("url") or url))
-            except Exception as exc:
-                future.set_result({"outcome": "unverified", "siteError": True, "url": url,
-                                   "reason": f"Lecture impossible ({type(exc).__name__})."})
+                result = task_queue.read("detail", url, load) if task_queue else load()
+                future.set_result(result)
             except BaseException as exc:
                 future.set_exception(exc)
                 raise
         return future.result().copy()
 
     dns_domains = set()
+    warning_counts = Counter()
     def warn(msg):
         # La découverte et l’inspection transmettent le même diagnostic, préfixé par leur URL.
         _, marker, detail = str(msg).partition(DNS_FAILURE)
@@ -331,7 +358,16 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
             if delimiter and re.fullmatch(r"[a-z0-9.-]+", host, re.I):
                 dns_domains.add(host.lower().removeprefix("www."))
         stats["failures"] += 1
-        stats["warnings"].append(str(msg)[:500])
+        # Keep every URL in the task diagnostics and manual leads. Equal reasons
+        # from a publisher need one journal line, including on a national search.
+        address = re.search(r"https?://[^\s]+", str(msg))
+        reason = str(msg)
+        if address:
+            source = publisher(address[0])
+            reason = reason[address.end():].lstrip(" :·")
+            reason = re.sub(r"https?://[^\s)]+", lambda match: urlsplit(match[0]).hostname or "", reason)
+            reason = f"{source.name if source else 'Source'} · {reason}"
+        warning_counts[reason[:500]] += 1
     def find(zone, cities):
         stage = "Recherche " + zone
         emit(stage, "running", ", ".join(cities))
@@ -342,7 +378,8 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                                criteria=criteria, recent_checks=settings.get("_recentChecks", ()),
                                diagnostics=zone_diagnostics[zone], catalogue_urls=catalogues[zone],
                                detail_reader=inspect_once if inspect_fn is inspect_listing else None,
-                               on_catalogue=coverage.record, allowed_cities=settings.get("communes", []))
+                               on_catalogue=coverage.record, allowed_cities=settings.get("communes", []),
+                               task_queue=task_queue)
         return discover_fn(zone, cities, progress)
     gathered = {}
     incomplete_cities = set()
@@ -363,6 +400,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                 coverage.detail_error(url, selected_city(problem.get("city"), allowed), problem["reason"])
                 if problem["outcome"] == "blocked":
                     blocked_urls.add(url)
+            blocked_urls.update(report.get("restrictedDetails", ()))
             uncertain_urls.update(report.get("detailUncertain", ()))
             uninspected_urls.update(report.get("uninspectedDetails", ()))
             for message in warnings:
@@ -405,6 +443,8 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
     for old in sorted(known, key=lambda row: (not needs_price_recheck(row), rotation(row))):
         if old.get("origin") == "manual":
             continue
+        if not any(adapters.enabled(url, criteria) for url in all_urls(old)):
+            continue
         if not selected_city(old.get("city"), allowed) or not normalize_url(old.get("url")):
             continue
         keys = identity_keys(old)
@@ -417,11 +457,14 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
         targets.append(saved)
         by_key.update({k: saved for k in keys})
     emit("Vérification des fiches", "running", f"{len(targets)} fiche(s) individuelles à contrôler.")
-    def inspect(target):
+    def target_urls(target):
         old = lookup(read_index, target)
         if old and old.get("origin") == "manual":
             old = None  # Les alias saisis par l’utilisateur ne sont jamais visités.
-        urls = list(dict.fromkeys([target["url"], *sorted(all_urls(target) | all_urls(old or {}))]))
+        urls = dict.fromkeys([target["url"], *sorted(all_urls(target) | all_urls(old or {}))])
+        return [url for url in urls if adapters.enabled(url, criteria)]
+    def inspect(target):
+        urls = target_urls(target)
         attempted = []
         errors = []
         best = None
@@ -451,6 +494,9 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                     best = outcome
         return active or best, attempted, errors
     read_index = index.copy()
+    if task_queue:
+        task_queue.plan("detail", ((url, selected_city(target.get("city"), allowed))
+                                   for target in targets for url in target_urls(target)))
     pending = {}
     verified = set()
     retired = {live_id({}, url) for url in removed if not lookup(index, {"url": url})}
@@ -467,8 +513,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                     continue
                 reason = failed.get("reason") or failed["outcome"]
                 if failed["outcome"] == "blocked":
-                    if failed.get("siteError", True):
-                        blocked_urls.add(failed_url)
+                    blocked_urls.add(failed_url)
                 else:
                     uncertain_urls.add(failed_url)
                 if failed.get("siteError", failed["outcome"] == "blocked"):
@@ -497,7 +542,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                     coverage.verify(selected_city(city, allowed), old["id"])
                 stats["duplicates"] += 1
                 continue
-            updated = observation(source, candidate, old, settings, now())
+            updated = observation(source, candidate, old, settings, source.get("_readAt") or now())
             if updated is None:
                 continue
             listing_id = updated["id"]
@@ -517,17 +562,20 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
             pending[listing_id] = (original, updated)
             for key in identity_keys(updated):
                 index[key] = updated
+    stage_listing = settings.get("_stageListing")
     for original, row in pending.values():
-        if save(row) is False:
+        change = "new" if original is None else "changed" if changed(original, row, row["verification"]) else None
+        saved = stage_listing(row, change) if stage_listing else save(row)
+        if saved is False:
             stats["duplicates"] += 1
-        elif original is None:
-            stats["new"] += 1
-        elif changed(original, row, row["verification"]):
-            stats["changed"] += 1
+        elif change:
+            stats[change] += 1
     stats["verified"] = len(verified)
     stats["unavailable"] = len(retired - verified)
     stats["retiredUrls"] = sorted(retired_urls)
     stats["coverage"] = coverage.snapshot()
+    if task_queue:
+        stats["taskProgress"] = task_queue.progress()
     if discover_fn is discover:
         stats["cataloguesPlanned"] = sum(len(urls) for urls in catalogues.values())
         stats["cataloguesAttempted"] = coverage.attempted_catalogues()
@@ -535,7 +583,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
         if row["city"] in incomplete_cities:
             row["siteErrorsPartial"] = True
     stats["siteErrors"] = coverage.site_errors()
-    stats["blocked"] = len(blocked_urls)
+    stats["blockedDetails"] = len(blocked_urls)
     stats["unverified"] = len(uncertain_urls)
     catalogue_states = [info["state"] for report in zone_diagnostics.values()
                         for info in report.get("catalogues", {}).values()]
@@ -564,11 +612,28 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
         if lead:
             leads[url] = lead
     stats["detailLeads"] = sorted(leads.values(), key=lambda item: (item["site"], item["url"]))
+    restricted_pages = {}
+    for report in zone_diagnostics.values():
+        for url, info in report.get("catalogues", {}).items():
+            for issue in info.get("pageIssues") or [info]:
+                if issue["state"] == "blocked":
+                    address = issue.get("errorUrl") or url
+                    source = publisher(address)
+                    if source:
+                        restricted_pages[address] = dict(site=source.name, url=address, reason=issue["reason"])
+    stats["catalogueLeads"] = sorted(restricted_pages.values(), key=lambda item: (item["site"], item["url"]))
+    stats["blockedCatalogues"] = len(restricted_pages)
+    stats["blocked"] = len(blocked_urls | restricted_pages.keys())
+    stats["warnings"] = [f"{reason} ({count} signalements)" if count > 1 else reason
+                         for reason, count in sorted(warning_counts.items())]
+    if stats["blocked"]:
+        emit("Accès aux sources", "warning",
+             f"{stats['blockedCatalogues']} page(s) de catalogue et {stats['blockedDetails']} fiche(s) restreintes.")
     if not targets and dns_domains:
         emit("Vérification des fiches", "warning", "La collecte n’a fourni aucun lien à vérifier après les erreurs DNS.")
     else:
         emit("Vérification des fiches", "warning" if stats["blocked"] or stats["unverified"] else "completed",
-             f"{stats['verified']} fiche(s) publiée(s), {stats['unavailable']} retrait(s), {stats['blocked']} accès bloqué(s), {stats['unverified']} contrôle(s) incertain(s).")
+             f"{stats['verified']} fiche(s) publiée(s), {stats['unavailable']} retrait(s), {stats['blockedDetails']} fiche(s) restreinte(s), {stats['unverified']} contrôle(s) incertain(s).")
     delayed_catalogues = sum(state in {"deferred", "skipped"} for state in catalogue_states)
     incomplete = stats["detailsNotInspected"] or delayed_catalogues
     if stats["verified"]:

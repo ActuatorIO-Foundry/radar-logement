@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from radar import public_http as net
+from radar.source_access import AccessPolicy
 from radar.sources import Publisher
 
 HOST = 'agency.example.test'
@@ -59,7 +60,8 @@ def local_proxy(tls_context=None):
 
 class ProxyTest(unittest.TestCase):
     def setUp(self):
-        for guard in (patch.dict(net.HOSTS, {HOST: Publisher('Test agency', HOST, r'/listing/\d+')}), patch.dict(net._LOCKS, {HOST: threading.Lock()}),
+        for guard in (patch.object(net, 'access_for', return_value=AccessPolicy("public_facts", None, "TLS fixture")),
+                      patch.dict(net.HOSTS, {HOST: Publisher('Test agency', HOST, r'/listing/\d+')}), patch.dict(net._LOCKS, {HOST: threading.Lock()}),
                       patch.dict(net._NEXT, {HOST: 0})):
             guard.start()
             self.addCleanup(guard.stop)
