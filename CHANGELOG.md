@@ -1,5 +1,15 @@
 # Historique des versions
 
+## 1.6.0 · 4 décembre 2026
+
+- La recherche conserve ses tâches de catalogue, de pagination et de fiche dans SQLite. Après un redémarrage, le moteur reprend la recherche ouverte avec le même identifiant et réutilise ses lectures terminées. Le journal détaille le travail restant et les issues de lecture par commune et par source.
+- Une veille périodique facultative se règle par `RADAR_INTERVAL_HOURS` (1 à 168 heures). Le serveur utilise le profil enregistré et tient compte des recherches manuelles.
+- Chaque domaine dispose d’une politique d’accès. Les catalogues restreints restent consultables manuellement. Un adaptateur facultatif prend en charge les campagnes publiques des Crous pour la recherche étudiante personnelle.
+- Les fiches conservent leurs observations. Une nouvelle source, un retrait confirmé ou une baisse de loyer comparable apparaît dans l’historique. Une panne de lecture laisse la disponibilité à confirmer.
+- Le profil accepte les pondérations de score, les équipements obligatoires, un temps de trajet maximal et l’état du bien. Le détail du coût mensuel tient compte du loyer, des charges, du parking nécessaire, de l’aide estimée et des déplacements. Les montants manquants apparaissent dans le détail.
+- La carte locale permet d’inspecter les communes d’un rayon et les biens associés. L’ajout manuel accepte une photo autorisée. Une liste de préparation de visite est disponible sur la fiche. Un modèle Ollama installé localement peut en prioriser les questions à la demande.
+- Les contrôles HTTP renforcent la validation des origines et du JSON. Le guide de contribution décrit les fixtures et les conditions d’ajout d’un éditeur. La CI ajoute un parcours Chromium à la matrice Python macOS, Windows et Linux.
+
 ## 1.5.0 · 4 décembre 2026
 
 - Chaque lancement parcourt tous les catalogues configurés pour le profil, leur pagination reconnue et toutes les fiches repérées dans le périmètre. Les anciennes limites par secteur et par catalogue ont été supprimées. Les annonces déjà connues, y compris celles précédemment signalées retirées, sont recontrôlées.

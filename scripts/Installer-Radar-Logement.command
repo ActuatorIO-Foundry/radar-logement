@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installe le dépôt autonome dans le dossier de projets du Mac.
+# Installe le dépôt autonome dans le dossier personnel ou à l’emplacement indiqué.
 set -eu
 
 remote='https://github.com/ActuatorIO-Foundry/radar-logement.git'
@@ -7,7 +7,7 @@ if [ "$#" -gt 1 ]; then
     echo 'Usage : Installer-Radar-Logement.command [dossier de destination]' >&2
     exit 2
 fi
-destination=${1:-"$HOME/Desktop/Perso/radar-logement"}
+destination=${1:-"$HOME/radar-logement"}
 case "$destination" in /*) ;; *) destination="$PWD/$destination" ;; esac
 if ! command -v git >/dev/null 2>&1 || ! git --version >/dev/null 2>&1; then
     echo 'Git est nécessaire. Sur macOS, installez les outils de ligne de commande Apple, puis relancez ce fichier.' >&2
