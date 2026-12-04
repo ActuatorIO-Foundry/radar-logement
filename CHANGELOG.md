@@ -1,5 +1,10 @@
 # Historique des versions
 
+## 1.7.1 · 4 décembre 2026
+
+- La commande d’installation du README suit la branche stable `main`. Les archives et les tags permettent d’installer une version précise.
+- Le parcours de test Chromium utilise Ubuntu 24.04, compatible avec la version de Playwright du projet. Les tests Windows ferment la base de migration et laissent la recherche de grande taille se terminer avant le nettoyage.
+
 ## 1.7.0 · 4 décembre 2026
 
 - Dans le Var, la recherche inclut de nouveaux catalogues communaux, les secteurs est et ouest de Toulon et quatre portefeuilles d’agences qui publient aussi leurs locations sur FNAIM Var. Les fiches et le comparatif indiquent l’agence quand l’éditeur la précise.

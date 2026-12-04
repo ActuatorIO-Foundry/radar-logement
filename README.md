@@ -9,12 +9,12 @@ Radar Logement rassemble les locations publiées par les agences de votre secteu
 Installez **Python 3.10 ou plus récent**. La bibliothèque standard suffit. Depuis un terminal macOS ou Linux, ouvrez le dossier du projet et lancez le service.
 
 ```sh
-git clone --branch v1.6.0 https://github.com/ActuatorIO-Foundry/radar-logement.git
+git clone --branch main https://github.com/ActuatorIO-Foundry/radar-logement.git
 cd radar-logement
 python3 server.py --open
 ```
 
-La commande Git installe la version publiée sous le tag `v1.6.0`. Pour travailler sur la refonte dans une copie existante, utilisez `git switch Refactor`. Si vous avez téléchargé l’archive de la version, décompressez-la et exécutez `python3 server.py --open` dans le dossier contenant `server.py`.
+La commande installe la branche stable `main`. Pour installer une version précise, remplacez `main` par son tag. Vous pouvez aussi télécharger son archive, la décompresser et exécuter `python3 server.py --open` dans le dossier contenant `server.py`. [Versions publiées](https://github.com/ActuatorIO-Foundry/radar-logement/releases)
 
 | Système | Autre mode de lancement |
 |---|---|
