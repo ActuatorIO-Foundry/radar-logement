@@ -36,8 +36,8 @@ class AccessError(Exception):
 
 class ReadDeferred(AccessError):
     """The host delay is still active; no request was sent for this page."""
-    def __init__(self):
-        super().__init__("Lecture différée pour respecter le délai entre deux requêtes.", "blocked")
+    def __init__(self, reason="Lecture différée pour respecter le délai entre deux requêtes."):
+        super().__init__(reason, "blocked")
         self.request_started = False
 
 
@@ -156,11 +156,11 @@ def _retry_after(value):
     if value:
         try:
             if value.isdigit():
-                return int(value)
+                return float(value)
             return max(0, parsedate_to_datetime(value).timestamp() - time.time())
         except (ValueError, OverflowError, TypeError):
             pass
-    return 900
+    return None
 
 
 def _request(url, limit, delay=0.35):
@@ -168,8 +168,8 @@ def _request(url, limit, delay=0.35):
     host = p.hostname
     with _LOCKS[host]:
         pause = _NEXT.get(host, 0) - time.monotonic()
-        if pause > 3:
-            raise ReadDeferred()
+        if pause > threading.TIMEOUT_MAX:
+            raise ReadDeferred(f"Lecture différée sur {host}. Le délai demandé dépasse la durée programmable.")
         if pause > 0:
             time.sleep(pause)
         conn = _connection(host)
@@ -187,7 +187,11 @@ def _request(url, limit, delay=0.35):
                 if len(raw) > limit:
                     raise AccessError("Page trop volumineuse.")
             if resp.status in (403, 429, 503):
-                delay = max(delay, _retry_after(resp.headers.get("Retry-After")))
+                retry = _retry_after(resp.headers.get("Retry-After"))
+                if retry is not None:
+                    delay = max(delay, retry)
+                elif resp.status == 429:
+                    delay = max(delay, 900)
             encoding = resp.headers.get_content_charset() or "utf-8"
             try:
                 body = raw.decode(encoding, errors="replace")
@@ -235,16 +239,17 @@ class Rules:
                 elif field in ("allow", "disallow") and value:
                     # Direct matching below avoids pathological wildcard regular expressions.
                     pattern = value.rstrip("$").split("*")
-                    self.rules.append((len(value.replace("*", "").rstrip("$")), field == "allow", pattern, value.endswith("$")))
+                    self.rules.append((len(value.replace("*", "").rstrip("$")), field == "allow", pattern, value.endswith("$"), value))
 
-    def permits(self, path):
+    def blocking_rule(self, path):
+        """Return the publisher's matching Disallow pattern, or None when this path is allowed."""
         matched = []
-        for length, allow, parts, anchored_end in self.rules:
+        for length, allow, parts, anchored_end, original in self.rules:
             if not path.startswith(parts[0]):
                 continue
             if len(parts) == 1:
                 if not anchored_end or path == parts[0]:
-                    matched.append((length, allow))
+                    matched.append((length, allow, original))
                 continue
             pos = len(parts[0])
             for part in parts[1:-1]:
@@ -255,8 +260,12 @@ class Rules:
             else:
                 last = parts[-1]
                 if (path[pos:].endswith(last) if anchored_end else last in path[pos:]):
-                    matched.append((length, allow))
-        return max(matched, default=(0, True))[1]
+                    matched.append((length, allow, original))
+        _, allowed, rule = max(matched, key=lambda match: match[:2], default=(0, True, None))
+        return None if allowed else rule
+
+    def permits(self, path):
+        return self.blocking_rule(path) is None
 
 
 _REDIRECTS = (301, 302, 303, 307, 308)
@@ -307,8 +316,16 @@ def read_page(url):
         try:
             rules = _rules(p.hostname)
             path_query = p.path + ("?" + p.query if p.query else "")
-            if not rules.permits(path_query) or not rules.permits(unquote(path_query)):
-                raise AccessError("Accès refusé par robots.txt.", "blocked")
+            rule = rules.blocking_rule(path_query)
+            decoded = unquote(path_query)
+            if rule is None and decoded != path_query:
+                rule = rules.blocking_rule(decoded)
+            if rule is not None:
+                # The destination may contain tracking values, access tokens or a saved search.
+                destination = urlunsplit((p.scheme, p.netloc, p.path, "", ""))
+                stage = "après redirection" if len(visited) > 1 else "à l’adresse initiale"
+                raise AccessError(f"Accès refusé par robots.txt {stage} sur {destination} (Disallow: {rule}).",
+                                  "blocked", url=destination)
             reply = _request(url, BODY_LIMIT, rules.delay)
         except ReadDeferred as exc:
             exc.request_started = len(visited) > 1

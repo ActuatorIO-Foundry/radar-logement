@@ -54,9 +54,46 @@ class DiscoveryTests(unittest.TestCase):
         with patch.object(crawler, "catalogues", return_value=(CAT,)), patch.object(crawler, "read_page", side_effect=lambda url: reply(url, catalogue if url == CAT else AD)) as read:
             found, warnings = crawler.discover("Est", ["La Valette-du-Var"], lambda _: None)
         self.assertEqual(warnings, [])
-        self.assertEqual([r["url"] for r in found], [DETAIL])
+        self.assertCountEqual([r["url"] for r in found], [DETAIL + "?utm_source=test", DETAIL])
         self.assertIs(found[0]["_inspectedByDiscovery"], True)
-        self.assertEqual(read.call_count, 2)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [CAT, DETAIL + "?utm_source=test", DETAIL])
+
+    def test_only_published_urls_are_checked_against_query_specific_robots(self):
+        tagged = DETAIL + "?utm_source=test"
+        distinct = DETAIL + "?lot=2"
+        html = f'<a href="{tagged}">Consulter</a><a href="{distinct}">Autre annonce</a>'
+        rules = Rules("User-agent: *\nDisallow: /*?utm_source=test$")
+        diagnostics = {}
+        def request(url, *_):
+            return reply(url, html if url == CAT else AD)
+        with patch.object(public_http, "_rules", return_value=rules), patch.object(public_http, "_request", side_effect=request) as read:
+            found, _ = crawler.discover("Est", ["La Valette-du-Var"], lambda _: None, catalogue_urls=[CAT], diagnostics=diagnostics)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [CAT, distinct])
+        self.assertEqual(diagnostics["detailErrors"][tagged]["outcome"], "blocked")
+        self.assertIn("robots.txt", diagnostics["detailErrors"][tagged]["reason"])
+        self.assertEqual([r["url"] for r in found], [distinct])
+        # A separate, explicitly published clean anchor is independently eligible.
+        html += f'<a href="{DETAIL}">Consulter</a>'
+        with patch.object(public_http, "_rules", return_value=rules), patch.object(public_http, "_request", side_effect=request) as read:
+            found, _ = crawler.discover("Est", ["La Valette-du-Var"], lambda _: None, catalogue_urls=[CAT])
+        self.assertCountEqual([call.args[0] for call in read.call_args_list], [CAT, distinct, DETAIL])
+        self.assertCountEqual([r["url"] for r in found], [distinct, DETAIL])
+
+    def test_explicit_nofollow_is_retained_for_structured_and_tracking_variants(self):
+        structured = json.dumps({"@type": "ListItem", "item": DETAIL})
+        html = (f'<script type="application/ld+json">{structured}</script><a href="{DETAIL}">fiche</a>'
+                f'<a href="{DETAIL}?utm_source=test" rel="external nofollow">fiche</a>'
+                f'<a href="{DETAIL}?lot=2">autre</a>')
+        self.assertEqual(crawler.catalogue_links(CAT, crawler.Page(html))[0], [(DETAIL + "?lot=2", "autre")])
+
+    def test_redirect_to_another_functional_id_does_not_verify_or_retire_original(self):
+        original, other = DETAIL + "?lot=1", DETAIL + "?lot=2"
+        with patch.object(crawler, "read_page", return_value=reply(other, AD)):
+            self.assertEqual(crawler.inspect_listing(original)["outcome"], "unverified")
+        with patch.object(crawler, "read_page", side_effect=AccessError("HTTP 410.", "unavailable", status=410, url=other)):
+            self.assertEqual(crawler.inspect_listing(original)["outcome"], "unverified")
+        with patch.object(crawler, "read_page", return_value=reply(original + "&utm_campaign=test", AD)):
+            self.assertEqual(crawler.inspect_listing(original)["outcome"], "active")
 
     def test_discovery_for_new_commune_visits_catalogue_and_checks_each_address(self):
         starts = crawler.catalogues("Autres communes", ["Rennes"])

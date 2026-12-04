@@ -1,24 +1,21 @@
 """Read current public rental catalogues, then check the individual advertisement."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
-from collections import Counter
+from collections import Counter, deque
 from html import unescape
 from html.parser import HTMLParser
-from itertools import zip_longest
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
+from .identity import normalize_url
 from .public_http import AccessError, ReadDeferred, read_page, safe_url
 from . import localities, preferences
 from .coverage import direct_catalogue_owners
-from .sources import LOCALITIES, catalogues, city_match, city_name, fold, is_detail, publisher, selected_city, town_catalogues, town_label, town_name
+from .sources import LOCALITIES, catalogues, city_match, city_name, fold, is_detail, publisher, selected_city, town_label, town_name
 
-MAX_OFFERS = 27
-MIN_EXTRA_OFFERS = 10
-MAX_PER_CATALOGUE = 8
-ZONE_SECONDS = 100
 PRICE_PARSER_VERSION = 2
 _AMOUNT = r"(?<![\w.,])(\d{1,3}(?:[ .\u00a0\u202f]\d{3})+(?:,\d{1,2})?|\d{1,6}(?:[,.]\d{1,2})?)"
 _REFERENCE = re.compile(r"\b(?:r[eé]f(?:[eé]rence)?|mandat)\.?\s*(?:n[°ºo]\s*)?[:#=]?\s*(?:[a-z]+[-/]?)?\d[\w/-]*\b", re.I)
@@ -30,6 +27,9 @@ _CHALLENGE = re.compile(r"just a moment|checking your browser|verify (?:that )?y
 _SKIP = {"script", "style", "svg", "nav", "footer", "noscript", "template", "form"}
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 _RELATED = re.compile(r"(?:simil(?:ar|air)|recommend|recommand|related|suggestion|breadcrumb|fil-ariane|sidebar|footer|navigation|menu|newsletter|cookie|carousel|advertis|contact-agent|agency-description)", re.I)
+_PAGINATION = re.compile(r"(?:^|[\s_-])(?:pagination|paginator|pager|page-numbers)(?=$|[\s_-])", re.I)
+_NEXT_LABELS = {"suivant", "suivante", "page suivante", "aller a la page suivante", "next", "next page"}
+_PAGE_LABEL = re.compile(r"(?:(?:aller a la |go to )?page )?[1-9]\d*")
 _AFTER_LISTING = re.compile(
     r"\b(?:biens?|annonces?|logements?|offres?)\s+similaires?\b|\b(?:ces annonces (?:peuvent|pourraient)|"
     r"vous (?:aimerez|pourriez aimer) (?:aussi|également)|découvrez nos autres (?:biens|offres)|"
@@ -53,14 +53,19 @@ class Page(HTMLParser):
         at = dict(attrs)
         if tag == "meta" and at.get("content"):
             self.meta[(at.get("property") or at.get("name") or "").lower()] = at["content"]
-        if tag == "link" and "next" in (at.get("rel") or "").split() and at.get("href"):
-            self.links.append((at["href"], "suivant", "next"))
+        if tag == "link" and "next" in (at.get("rel") or "").lower().split() and at.get("href"):
+            self.links.append((at["href"], "suivant", at["rel"]))
         if tag not in _VOID:
             inherited = self.stack[-1] if self.stack else {}
             own_heading = [] if tag == "h1" else inherited.get("h1")
             if tag == "h1":
                 self.headings.append(own_heading)
-            anchor = {"href": at.get("href"), "rel": at.get("rel") or "", "text": []} if tag == "a" else inherited.get("a")
+            pagination = inherited.get("pagination") or _PAGINATION.search(
+                " ".join(at.get(k) or "" for k in ("class", "id", "aria-label")))
+            anchor = inherited.get("a")
+            if tag == "a":
+                anchor = {"href": at.get("href") if at.get("aria-disabled") != "true" else None,
+                          "rel": at.get("rel") or "", "text": [], "label": at.get("aria-label") or at.get("title") or ""}
             ld = [] if tag == "script" and "ld+json" in (at.get("type") or "").lower() else inherited.get("ld")
             hidden = inherited.get("hidden") or tag in _SKIP or "hidden" in at or at.get("aria-hidden") == "true"
             ancillary = (inherited.get("ancillary") or tag in {"a", "aside", "nav", "footer", "form"}
@@ -71,7 +76,7 @@ class Page(HTMLParser):
             if tag == "h1" and self.lease_heading is None and not hidden and not ancillary:
                 self.lease_heading = own_heading
             self.stack.append(dict(tag=tag, hidden=hidden, ancillary=ancillary, primary=primary, main=main, h1=own_heading,
-                                   a=anchor, ld=ld, title=tag == "title" or inherited.get("title")))
+                                   a=anchor, ld=ld, pagination=pagination, title=tag == "title" or inherited.get("title")))
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -87,7 +92,14 @@ class Page(HTMLParser):
             for node in self.stack[i:]:
                 if node["tag"] == "a" and node["a"]["href"]:
                     a = node["a"]
-                    self.links.append((a["href"], " ".join(a["text"]), a["rel"]))
+                    text = " ".join(a["text"]).strip()
+                    rel = a["rel"]
+                    if fold(a["label"]) in _NEXT_LABELS or (node["pagination"] and text in {">", "›", "»", "→"}):
+                        rel += " next"
+                    if (node["pagination"] and _PAGE_LABEL.fullmatch(fold(text))
+                            or a["label"] and re.fullmatch(r"(?:aller a la |go to )?page [1-9]\d*", fold(a["label"]))):
+                        rel += " pagination"
+                    self.links.append((a["href"], text or a["label"], rel))
                 if node["tag"] == "script" and node["ld"]:
                     try:
                         data = json.loads("".join(node["ld"]))
@@ -105,7 +117,7 @@ class Page(HTMLParser):
             node["ld"].append(data)
         if node.get("title"):
             self.title_bits.append(data.strip())
-        if node.get("a") and not node.get("hidden"):
+        if node.get("a") and (not node.get("hidden") or node.get("pagination") or node.get("tag") == "a"):
             node["a"]["text"].append(data.strip())
         if node.get("hidden") or node.get("title"):
             return
@@ -457,8 +469,7 @@ def inspect_listing(url: str, *, communes=()) -> dict:
         return dict(row, reason="Source ou chemin de fiche hors périmètre.")
     try:
         reply = read_page(clean_url)
-        if is_detail(reply.url) and (publisher(reply.url) != publisher(clean_url) or
-                                     urlsplit(reply.url).path.rstrip("/") != urlsplit(clean_url).path.rstrip("/")):
+        if is_detail(reply.url) and normalize_url(reply.url) != normalize_url(clean_url):
             return dict(row, siteError=True, reason="Redirection vers une fiche différente ; identité à vérifier.")
         if not is_detail(reply.url):
             return dict(row, siteError=True, reason="Redirection vers le catalogue ou l’accueil.")
@@ -467,9 +478,7 @@ def inspect_listing(url: str, *, communes=()) -> dict:
         return dict(row, outcome=exc.outcome, readDeferred=True, siteError=False, reason=str(exc))
     except AccessError as exc:
         if exc.outcome == "unavailable" and exc.url:
-            target = urlsplit(exc.url)
-            original = urlsplit(url)
-            if publisher(exc.url) != publisher(url) or target.path.rstrip("/") != original.path.rstrip("/"):
+            if normalize_url(exc.url) != normalize_url(url):
                 return dict(row, siteError=True, reason=f"HTTP {exc.status} après redirection vers une autre page ; retrait de la fiche non confirmé.")
             return dict(row, outcome="unavailable", reason=f"Fiche retirée par l’éditeur (HTTP {exc.status}).")
         return dict(row, outcome=exc.outcome, siteError=exc.outcome != "unavailable", reason=str(exc))
@@ -478,39 +487,49 @@ def inspect_listing(url: str, *, communes=()) -> dict:
 
 
 def catalogue_links(url, page):
-    seen = set()
     if re.search(r"\b(?:none|nofollow)\b", page.meta.get("robots", "") + " " + page.meta.get("logementradar", ""), re.I):
-        return [], None
+        return [], []
+    origin = publisher(url)
     links = list(page.links)
     # ListItem.item may be a URL, a nested @id or a nested offer.url.
     for obj in nodes(page.jsonld):
         for key in ("url", "@id", "item"):
             if isinstance(obj.get(key), str):
-                links.append((obj[key], clean(obj.get("name")), ""))
-    details, next_page = [], None
-    origin = publisher(url)
+                links.append((obj[key], clean(obj.get("name")), "jsonld"))
+    edges, nofollow, nofollow_paths = [], set(), set()
     for href, label, rel in links:
-        if "nofollow" in rel.lower().split():
-            continue
         if not isinstance(href, str) or href.startswith(("#", "mailto:", "tel:", "javascript:")):
             continue
         try:
             candidate = safe_url(urljoin(url, href))
         except (ValueError, AccessError):
             continue
-        if publisher(candidate) != origin or candidate in seen:
+        if publisher(candidate) != origin:
+            continue
+        if "nofollow" in rel.lower().split():
+            nofollow.add(normalize_url(candidate))
+            nofollow_paths.add(urlsplit(candidate).path.rstrip("/"))
+        else:
+            edges.append((candidate, label, rel))
+
+    seen, details, next_pages = set(), [], []
+    for candidate, label, rel in edges:
+        identity = normalize_url(candidate)
+        if identity in nofollow:
+            continue
+        # A structured copy without a query must not undo an explicit nofollow link.
+        if rel == "jsonld" and not urlsplit(candidate).query and urlsplit(candidate).path.rstrip("/") in nofollow_paths:
             continue
         if is_detail(candidate):
-            # Listing identity on the supported publishers lives in the path.
-            candidate = urlunsplit((*urlsplit(candidate)[:3], "", ""))
-            if candidate in seen:
-                continue
+            if candidate not in seen:
+                # Each published URL can have its own robots rule, including the query.
+                seen.add(candidate)
+                details.append((candidate, label))
+        elif candidate not in seen and ({"next", "pagination"}.intersection(rel.lower().split())
+                or fold(label) in _NEXT_LABELS or re.fullmatch(r"(?:aller a la |go to )?page [1-9]\d*", fold(label))):
             seen.add(candidate)
-            details.append((candidate, label))
-        elif "next" in rel.lower().split() or fold(label) in {"suivant", "suivante", "page suivante"}:
-            next_page = candidate
-    return details, next_page
-
+            next_pages.append(candidate)
+    return details, next_pages
 
 # Count only messages that explicitly describe this search. A blank catalogue
 # or a page rendered by JavaScript does not establish an empty inventory.
@@ -552,24 +571,30 @@ def _catalogue_redirect_matches(start, final, page, cities, owner=None):
     return bool(re.search(r"\b(?:locations?|louer)\b", heading))
 
 
-def scan_catalogue(start, cities, chosen, queued, deferred_urls, quiet, deadline, on_catalogue,
-                   *, owner=None, hinted_cities=None):
-    info = dict(rawLinks=0, newLinks=0, duplicates=0, outside=0, deferredLinks=0, pagesRead=0, ownerLinks=0)
-    candidates, warnings = [], []
-    host = urlsplit(start).hostname
+def scan_catalogue(start, cities, chosen, queued, deferred_urls, on_catalogue, *, owner=None, hinted_cities=None, log=None):
+    info = dict(rawLinks=0, newLinks=0, duplicates=0, outside=0, deferredLinks=0, pagesRead=0)
+    candidates, warnings, failures = [], [], []
     if start in deferred_urls:
-        return candidates, dict(info, state="deferred", reason="Catalogue précédemment retiré (HTTP 410), prochain essai après le délai."), warnings
-    if host in quiet:
-        return candidates, dict(info, state="skipped", reason="Source déjà bloquée ou inaccessible lors de cette recherche."), warnings
+        return candidates, dict(info, state="deferred", reason="Nouvelle lecture de ce catalogue différée."), warnings
     on_catalogue(start, dict(state="attempted"))
-    page_url, explicit_empty, readable = start, False, False
-    try:
-        for _ in range(2):
-            if page_url in deferred_urls:
-                return candidates, dict(info, state="deferred", reason="Page de pagination précédemment retirée."), warnings
+    explicit_empty, readable = False, False
+    pages = deque([start])
+    scheduled, resolved, document_paths = {start}, set(), {}
+    progress_at = time.monotonic()
+    while pages:
+        page_url = pages.popleft()
+        if page_url in resolved:
+            continue
+        if page_url in deferred_urls:
+            failures.append(dict(state="deferred", reason="Nouvelle lecture de la page de pagination différée."))
+            continue
+        try:
             reply = read_page(page_url)
             if publisher(reply.url) != publisher(start) or is_detail(reply.url):
                 raise AccessError("La destination n’est plus le catalogue d’origine.")
+            if reply.url in resolved:
+                continue
+            resolved.add(reply.url)
             page = Page(reply.body)
             if _CHALLENGE.search(fold(" ".join(page.title_bits) + " " + " ".join(page.words[:12]))):
                 raise AccessError("Page de contrôle d’accès.", "blocked")
@@ -584,10 +609,27 @@ def scan_catalogue(start, cities, chosen, queued, deferred_urls, quiet, deadline
             readable |= bool(page.words or page.jsonld)
             links, following = catalogue_links(reply.url, page)
             info["rawLinks"] += len(links)
+            new_pages = [url for url in following if url not in scheduled and url not in resolved]
+            if new_pages:
+                # A relative "next/" can keep appending itself to an unchanged page.
+                # Siblings serving the same template may lead to distinct continuations.
+                signature = (hashlib.sha256(reply.body.encode()).digest(), tuple(link for link, _ in links))
+                previous_paths = document_paths.setdefault(signature, set())
+                current = urlsplit(reply.url).path.rstrip("/") + "/"
+                for next_url in new_pages:
+                    target = urlsplit(next_url).path.rstrip("/") + "/"
+                    suffix = target[len(current):] if target.startswith(current) else ""
+                    if suffix and current.endswith(suffix) and current[:-len(suffix)] in previous_paths:
+                        warnings.append(f"{page_url} : pagination répétée à l’identique sous une nouvelle adresse.")
+                        continue
+                    scheduled.add(next_url)
+                    pages.append(next_url)
+                previous_paths.add(current)
+            if log and time.monotonic() - progress_at >= 10:
+                progress_at = time.monotonic()
+                log(f"{publisher(start).name} · {info['pagesRead']} page(s) de catalogue lue(s) · {start}")
             for link, label in links:
                 town = find_city(unquote(urlsplit(link).path), cities) or find_city(label, cities)
-                if owner and link not in deferred_urls and (not town or selected_city(town, {fold(owner): owner})):
-                    info["ownerLinks"] += 1
                 if town and city_match(town, chosen) is False:
                     info["outside"] += 1
                 elif link in deferred_urls:
@@ -600,32 +642,35 @@ def scan_catalogue(start, cities, chosen, queued, deferred_urls, quiet, deadline
                     if hinted_cities is not None and town:
                         hinted_cities[link] = selected_city(town, chosen)
                     info["newLinks"] += 1
-            if not following or following == page_url or len(candidates) >= MAX_PER_CATALOGUE or time.monotonic() > deadline:
-                break
-            page_url = following
-    except ReadDeferred as exc:
-        return candidates, dict(info, state="deferred", reason=str(exc), readDeferred=True,
-                                attemptedBeforeDeferral=exc.request_started or info["pagesRead"] > 0), warnings
-    except (AccessError, ValueError, RecursionError) as exc:
-        state, reason = "failed", str(exc)
-        if isinstance(exc, AccessError):
-            if exc.outcome == "unavailable" and exc.url and (
-                    publisher(exc.url) != publisher(page_url) or
-                    urlsplit(exc.url).path.rstrip("/") != urlsplit(page_url).path.rstrip("/") or
-                    urlsplit(exc.url).query != urlsplit(page_url).query):
-                reason = f"HTTP {exc.status} après redirection vers une autre page ; retrait du catalogue non confirmé."
-            elif exc.outcome == "unavailable":
-                state = "gone" if exc.status == 410 else "not_found"
-                reason = "Catalogue retiré (HTTP 410), inventaire inconnu." if state == "gone" else "Page de catalogue introuvable ; inventaire inconnu."
-                if state == "gone":
-                    info["goneUrl"] = page_url
-            elif exc.outcome == "blocked":
+        except ReadDeferred as exc:
+            failures.append(dict(state="deferred", reason=str(exc), readDeferred=True,
+                                 attemptedBeforeDeferral=exc.request_started))
+        except (AccessError, ValueError, RecursionError) as exc:
+            state, reason = "failed", str(exc)
+            if isinstance(exc, AccessError) and exc.outcome == "unavailable":
+                target = urlsplit(exc.url or page_url)
+                original = urlsplit(page_url)
+                if (publisher(exc.url or page_url) != publisher(page_url) or
+                        target.path.rstrip("/") != original.path.rstrip("/") or target.query != original.query):
+                    reason = f"HTTP {exc.status} après redirection vers une autre page ; retrait du catalogue non confirmé."
+                else:
+                    state = "gone" if exc.status == 410 else "not_found"
+                    reason = ("Catalogue retiré (HTTP 410), inventaire inconnu." if state == "gone"
+                              else "Page de catalogue introuvable ; inventaire inconnu.")
+                    if state == "gone":
+                        info.setdefault("goneUrls", []).append(page_url)
+                        info.setdefault("goneUrl", page_url)
+            elif isinstance(exc, AccessError) and exc.outcome == "blocked":
                 state = "blocked"
-            if ((exc.outcome == "blocked" and "refusé par robots.txt" not in reason and "suivi des liens" not in reason)
-                    or "réseau" in reason or "Résolution DNS" in reason):
-                quiet.add(host)
-        warnings.append(f"{page_url} : {reason}")
-        return candidates, dict(info, state=state, reason=reason, errorUrl=page_url), warnings
+            warnings.append(f"{page_url} : {reason}")
+            failures.append(dict(state=state, errorUrl=page_url, reason=reason))
+    if failures:
+        # Keep links from the pages successfully read, even when a sibling page fails.
+        failure = next((error for error in failures if error["state"] != "deferred"), failures[0])
+        if failure.get("readDeferred"):
+            failure["attemptedBeforeDeferral"] = bool(info["pagesRead"]) or any(e.get("attemptedBeforeDeferral") for e in failures)
+        info["pageIssues"] = [problem for problem in failures if "errorUrl" in problem]
+        return candidates, dict(info, **failure), warnings
     if info.get("localEmpty"):
         state, reason = "empty", "L’éditeur annonce zéro résultat pour cette commune. Les suggestions de communes voisines sont comptées séparément."
     elif candidates:
@@ -650,7 +695,7 @@ def scan_catalogue(start, cities, chosen, queued, deferred_urls, quiet, deadline
 
 
 def prioritize_catalogue_links(pools, criteria, recent_checks):
-    """Hints order the finite inspection budget; only a detail page can qualify a listing."""
+    """Visit promising cards first while retaining every eligible URL."""
     recent = {url: index for index, url in enumerate(recent_checks)}
     criteria = criteria or {}
     minimum = criteria.get("minRooms") or 0
@@ -684,15 +729,18 @@ def prioritize_catalogue_links(pools, criteria, recent_checks):
         tier = 2 if False in indicators else 0 if indicators else 1
         return (recent.get(url, -1), tier)
 
-    # Alternate catalogues within each priority, so a single agency cannot use up the quota.
-    batches = [sorted(pool, key=rank)[:MAX_PER_CATALOGUE] for pool in pools]
-    ordered = [entry for group in zip_longest(*batches) for entry in group if entry is not None]
-    return [url for url, _ in sorted(ordered, key=rank)]
+    # Alternate catalogues within each priority, without padding shorter catalogues.
+    ordered = []
+    for catalogue_index, pool in enumerate(pools):
+        ranked = sorted(((rank(entry), entry[0]) for entry in pool), key=lambda item: item[0])
+        for position, (priority, url) in enumerate(ranked):
+            ordered.append((priority, position, catalogue_index, url))
+    return [url for _, _, _, url in sorted(ordered)]
 
 
 def discover(zone: str, cities: list[str], log: callable, *, property_type="any", criteria=None,
              recent_checks=(), diagnostics=None, deferred_urls=(), on_catalogue=None,
-             allowed_cities=None) -> tuple[list[dict], list[str]]:
+             allowed_cities=None, catalogue_urls=None, detail_reader=None) -> tuple[list[dict], list[str]]:
     """Network discovery only. No account, payment, notification or schedule is involved."""
     if diagnostics is None:
         diagnostics = {}
@@ -702,31 +750,27 @@ def discover(zone: str, cities: list[str], log: callable, *, property_type="any"
         return [], ["Aucune commune sélectionnée dans cette zone."]
     allowed = cities if allowed_cities is None else allowed_cities
     chosen = {fold(c): c for c in allowed}
-    starts = catalogues(zone, cities, property_type=property_type)
+    starts = dict.fromkeys(catalogues(zone, cities, property_type=property_type) if catalogue_urls is None else catalogue_urls)
     if not starts:
-        return [], ["Zone de recherche non reconnue."]
+        return [], ["Zone de recherche non reconnue."] if catalogue_urls is None else []
     if on_catalogue is None:
         on_catalogue = lambda url, state: None
     deferred_urls = set(deferred_urls)
     warnings, results, pools = [], [], []
-    catalogue_deadline = time.monotonic() + ZONE_SECONDS
     seen, queued, attempted = set(), set(), set()
-    quiet, visited = set(), set()
     owners = direct_catalogue_owners(cities, property_type=property_type)
     hinted_cities = {}
     town_pools = {city: [] for city in cities}
     for start in starts:
         on_catalogue(start, {"state": "planned"})
 
-    def visit(start):
-        visited.add(start)
+    for start in starts:
         owner = owners.get(start)
-        candidates, info, problems = scan_catalogue(start, allowed, chosen, queued, deferred_urls, quiet,
-                                                    catalogue_deadline, on_catalogue, owner=owner, hinted_cities=hinted_cities)
+        candidates, info, problems = scan_catalogue(start, allowed, chosen, queued, deferred_urls,
+                                                    on_catalogue, owner=owner, hinted_cities=hinted_cities, log=log)
         diagnostics["catalogues"][start] = info
         on_catalogue(start, info)
-        if info.get("goneUrl"):
-            diagnostics["retiredCatalogues"].append(info["goneUrl"])
+        diagnostics["retiredCatalogues"].extend(info.get("goneUrls", ()))
         warnings.extend(problems)
         pools.append(candidates)
         for candidate in candidates:
@@ -735,70 +779,17 @@ def discover(zone: str, cities: list[str], log: callable, *, property_type="any"
             if town in town_pools:
                 town_pools[town].append(candidate)
         log(f"{publisher(start).name} · {info['reason']} · {start}")
-        return info
 
-    # One round per municipality before a second source for the same place.
-    # Keep shared or ambiguous town-name routes unattributed; address evidence on
-    # the detail page may still identify a home in the selected municipality.
-    routes = {}
-    general_domains = set()
-    for city in cities:
-        direct = [url for url in starts if owners.get(url) == city]
-        named = town_catalogues(city, property_type=property_type)
-        general_domains.update(publisher(url).domain for url in named)
-        if not direct:
-            direct = [url for url in starts if url in named]
-        by_source = {}
-        for url in direct:
-            by_source.setdefault(publisher(url).domain, []).append(url)
-        routes[city] = [url for group in zip_longest(*by_source.values()) for url in group if url]
-    covered = set()
-    for route_round in zip_longest(*routes.values()):
-        for city, start in zip(routes, route_round):
-            if not start or city in covered:
-                continue
-            info = diagnostics["catalogues"].get(start) or visit(start)
-            if owners.get(start) == city and (info["state"] == "empty" or
-                    info["state"] in {"links", "duplicates"} and info["ownerLinks"]):
-                covered.add(city)
-
-    # A slow municipal pass must leave time for local agencies. Visit one new
-    # publisher apiece before repeating other routes on a national catalogue.
-    remaining = [url for url in starts if url not in visited]
-    visited_domains = {publisher(url).domain for url in visited if
-                       diagnostics["catalogues"][url]["state"] not in {"deferred", "skipped"}}
-    new_publishers = {}
-    for url in remaining:
-        domain = publisher(url).domain
-        if domain not in visited_domains:
-            new_publishers.setdefault(domain, url)
-    agency_first = [new_publishers[domain] for domain in sorted(new_publishers, key=lambda domain: domain in general_domains)]
-    catalogue_deadline = time.monotonic() + ZONE_SECONDS
-    skipped = 0
-    for start in dict.fromkeys(agency_first + remaining):
-        if visited and time.monotonic() >= catalogue_deadline:
-            info = dict(state="skipped", reason="Délai des catalogues complémentaires atteint.")
-            diagnostics["catalogues"][start] = info
-            on_catalogue(start, info)
-            skipped += 1
-            continue
-        visit(start)
-    if skipped:
-        warnings.append(f"Délai atteint pour {skipped} catalogue(s) complémentaire(s) ; couverture partielle.")
-
-    # Give each batch municipality a chance even when a large regional catalogue
-    # puts all its offers past that catalogue's supplementary quota.
     first = [prioritize_catalogue_links([pool], criteria, recent_checks)[0] for pool in town_pools.values() if pool]
-    supplementary = prioritize_catalogue_links(pools, criteria, recent_checks)
-    first_urls = set(first)
-    detail_limit = max(MAX_OFFERS, len(first_urls) + MIN_EXTRA_OFFERS)
-    detail_deadline = time.monotonic() + ZONE_SECONDS
+    ordered = list(dict.fromkeys(first + prioritize_catalogue_links(pools, criteria, recent_checks)))
     outcomes = Counter()
     waiting = 0
-    for url in dict.fromkeys(first + supplementary):
-        if url not in first_urls and (time.monotonic() >= detail_deadline or len(attempted) >= detail_limit):
-            break
-        row = inspect_listing(url, communes=allowed)
+    progress_at = time.monotonic()
+    for index, url in enumerate(ordered):
+        if index % 25 == 0 or time.monotonic() - progress_at >= 10:
+            log(f"{index}/{len(ordered)} liens traités dans ce secteur · {len(attempted)} consultés, {waiting} différés.")
+            progress_at = time.monotonic()
+        row = detail_reader(url) if detail_reader else inspect_listing(url, communes=allowed)
         if row.get("readDeferred"):
             waiting += 1
             continue
@@ -832,9 +823,6 @@ def discover(zone: str, cities: list[str], log: callable, *, property_type="any"
     diagnostics["uninspectedDetails"] = sorted(queued - attempted)
     if waiting:
         warnings.append(f"Lecture différée pour {waiting} fiche(s) en raison du délai entre deux requêtes.")
-    remaining = len(diagnostics["uninspectedDetails"]) - waiting
-    if remaining:
-        warnings.append(f"Inspection bornée : {remaining} lien(s) supplémentaire(s) repéré(s) sans inspection.")
     diagnostics["detailOutcomes"] = dict(outcomes)
     log(f"{len(attempted)} fiche(s) consultée(s), {len(results)} localisée(s) dans la zone ; états {dict(outcomes)}.")
     return results, list(dict.fromkeys(warnings))

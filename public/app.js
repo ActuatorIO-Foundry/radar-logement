@@ -191,6 +191,7 @@ const ui = {
   openHistory: new Set(),
   openDiagnostics: new Set(),
   coverageQueries: new Map(),
+  leadPages: new Map(),
   localRun: null,
   pollTimer: null,
   pollErrors: 0,
@@ -403,6 +404,7 @@ async function clearSearch() {
     ui.openHistory.clear();
     ui.openDiagnostics.clear();
     ui.coverageQueries.clear();
+    ui.leadPages.clear();
     ui.lastOpened = null;
     filters.live = defaultFilters();
     ui.data = null;
@@ -1005,8 +1007,14 @@ function coverageSummary(run) {
   const attempted = rows.filter(row => row.cataloguesAttempted > 0).length;
   const read = rows.filter(row => row.cataloguesRead > 0).length;
   const verified = rows.filter(row => row.verified > 0).length;
+  const stats = run.stats || {};
+  const total = [stats.cataloguesAttempted, stats.cataloguesPlanned, stats.detailUrlsChecked, stats.detailUrlsConsidered];
+  const checks = total.every(Number.isInteger)
+    ? ' ' + total[0] + '/' + total[1] + ' catalogues tentés, agences comprises. ' +
+      total[2] + '/' + total[3] + ' liens de fiches contrôlés, refus d’accès compris.'
+    : '';
   return 'Catalogue tenté dans ' + attempted + '/' + count + ' communes et lu dans ' + read +
-    '/' + count + '. Au moins une fiche vérifiée dans ' + verified + '/' + count + ' communes.';
+    '/' + count + '. Au moins une fiche vérifiée dans ' + verified + '/' + count + ' communes.' + checks;
 }
 const coverageLabels = {
   verified: 'Fiche vérifiée', read: 'Catalogue lu', pending: 'Lecture en cours',
@@ -1054,6 +1062,37 @@ function siteErrorCell(report, key, running = false) {
     list(entry.reasons).map(reason => '<small>' + safe(reason) + '</small>').join('') + '</li>'
   ).join('') + '</ul>';
   return diagnosticDetails(key, label, detail);
+}
+function manualLeads(run) {
+  const seen = new Set(), entries = [];
+  for (const lead of list(run.stats?.detailLeads)) {
+    const raw = plain(lead?.url);
+    if (!/^https:\/\//i.test(raw)) continue;
+    const href = webUrl(raw);
+    if (!href || seen.has(href)) continue;
+    const url = new URL(href);
+    if (url.port || url.origin === location.origin) continue;
+    seen.add(href);
+    entries.push({href, host: url.hostname, path: url.pathname, site: plain(lead.site), reason: plain(lead.reason)});
+  }
+  if (!entries.length) return '';
+  const key = String(run.id), pages = Math.ceil(entries.length / resultSize);
+  const page = Math.min(ui.leadPages.get(key) || 1, pages);
+  const start = (page - 1) * resultSize, end = Math.min(start + resultSize, entries.length);
+  const rows = entries.slice(start, end).map((lead, offset) =>
+    '<li><a href="' + safe(lead.href) + '" target="_blank" rel="noopener noreferrer">' +
+    safe(lead.site || lead.host) + ' · fiche ' + (start + offset + 1) + ' ' + icon('open') + '</a>' +
+    '<small class="lead-url" title="' + safe(lead.href) + '">' + safe(lead.host + lead.path) + '</small>' +
+    (lead.reason ? '<small>' + safe(lead.reason) + '</small>' : '') + '</li>'
+  ).join('');
+  const pagination = pages < 2 ? '' : '<nav class="btns" aria-label="Pagination des fiches à ouvrir">' +
+    '<button type="button" class="secondary" data-lead-page="' + (page - 1) + '" ' +
+    (page === 1 ? 'disabled' : '') + '>Précédentes</button><span>Page ' + page + ' sur ' + pages + '</span>' +
+    '<button type="button" class="secondary" data-lead-page="' + (page + 1) + '" ' +
+    (page === pages ? 'disabled' : '') + '>Suivantes</button></nav>';
+  return diagnosticDetails(key + '/a-ouvrir', 'Fiches à ouvrir sur le site (' + entries.length + ')',
+    '<p class="hint">La commune et la disponibilité de ces logements restent à confirmer auprès de l’éditeur.</p>' +
+    '<ul class="site-error-list manual-leads">' + rows + '</ul>' + pagination);
 }
 function catalogueResult(row, key) {
   const counts = [
@@ -1139,6 +1178,7 @@ function journal() {
             '<div class="run-source-errors"><strong>Sites en erreur</strong>' +
             siteErrorCell(report, run.id + '/sources', activeStatus(run.status)) + '</div>' +
             unreadLinks(run) +
+            '<div data-leads-body>' + (ui.openHistory.has(String(run.id)) ? manualLeads(run) : '') + '</div>' +
             '<section class="commune-coverage"><h3>Vérification par commune</h3><p>' + safe(coverageSummary(run)) +
             '</p><div data-coverage-body>' + (ui.openHistory.has(String(run.id)) ? coverageTable(run) : '') + '</div></section>' +
             (stages.length
@@ -1756,11 +1796,10 @@ document.addEventListener(
     if (t.matches?.('details[data-run]') && t.isConnected) {
       if (t.open) {
         ui.openHistory.add(t.dataset.run);
-        const body = t.querySelector('[data-coverage-body]');
-        if (body && !body.childElementCount) {
-          const run = latestRuns().find(item => String(item.id) === t.dataset.run);
-          if (run) body.innerHTML = coverageTable(run);
-        }
+        const run = latestRuns().find(item => String(item.id) === t.dataset.run);
+        const body = t.querySelector('[data-coverage-body]'), leads = t.querySelector('[data-leads-body]');
+        if (run && body && !body.childElementCount) body.innerHTML = coverageTable(run);
+        if (run && leads && !leads.childElementCount) leads.innerHTML = manualLeads(run);
       } else ui.openHistory.delete(t.dataset.run);
     }
   },
@@ -1769,6 +1808,17 @@ document.addEventListener(
 document.addEventListener('click', (event) => {
   const target = event.target.closest('button,a');
   if (!target) return;
+  if (target.dataset.leadPage) {
+    const key = target.closest('[data-run]').dataset.run;
+    const run = latestRuns().find(item => String(item.id) === key);
+    if (!run) return;
+    const body = target.closest('[data-leads-body]');
+    ui.leadPages.set(key, Number(target.dataset.leadPage));
+    ui.openDiagnostics.add(key + '/a-ouvrir');
+    body.innerHTML = manualLeads(run);
+    body.querySelector('.manual-leads a')?.focus();
+    return;
+  }
   if (target.classList.contains('skip')) {
     event.preventDefault();
     $('#contenu').focus();

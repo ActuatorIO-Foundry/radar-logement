@@ -189,6 +189,20 @@ def is_detail(url):
     return bool(source and re.fullmatch(source.detail, urlsplit(url).path, re.I))
 
 
+def manual_lead(url, reason):
+    """Expose the original public listing link only if it belongs to a recognised publisher."""
+    if not isinstance(url, str) or len(url) > 2500 or re.search(r"[\x00-\x20\\\x7f]", url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.username is not None or parsed.password is not None
+                or parsed.port not in (443, None) or not is_detail(url)):
+            return None
+    except ValueError:
+        return None
+    return {"url": url, "site": publisher(url).name, "reason": reason}
+
+
 # Optional agency catalogues for the three regional presets.
 CATALOGUES = {
     "ouest": (

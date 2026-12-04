@@ -4,7 +4,7 @@ from unittest.mock import patch
 from radar import pipeline
 from radar.coverage import TownCoverage
 from radar.discover import discover
-from radar.public_http import AccessError, Reply
+from radar.public_http import AccessError, ReadDeferred, Reply
 
 
 class RunErrorsTest(unittest.TestCase):
@@ -21,6 +21,8 @@ class RunErrorsTest(unittest.TestCase):
                 return Reply(url, 200, {}, links)
             if url == blocked:
                 raise AccessError("Accès refusé par robots.txt.", "blocked")
+            if url in (reread, pending):
+                raise ReadDeferred()
             self.fail(f"Lecture inattendue pendant la découverte : {url}")
         old = [{"id": u, "origin": "live", "city": "Toulon", "url": u} for u in (blocked, reread)]
         def inspect(url):
@@ -28,8 +30,7 @@ class RunErrorsTest(unittest.TestCase):
                 return {"outcome": "blocked", "siteError": True, "reason": "Accès refusé par robots.txt."}
             return {"outcome": "unverified", "reason": "Données insuffisantes."}
         with patch("radar.discover.catalogues", return_value=[catalogue]), \
-             patch("radar.discover.read_page", side_effect=pages), \
-             patch("radar.discover.MIN_EXTRA_OFFERS", 0), patch("radar.discover.MAX_OFFERS", 1):
+             patch("radar.discover.read_page", side_effect=pages):
             stats = pipeline.run(settings, old, discover, inspect, lambda *args: None, lambda row: None)
         self.assertEqual(stats["blocked"], 1)
         self.assertEqual(stats["unverified"], 1)
@@ -51,7 +52,9 @@ class RunErrorsTest(unittest.TestCase):
         coverage = TownCoverage(["Toulon"], "apartment")
         url = "https://www.orpi.com/location-immobiliere-toulon/louer-appartement/"
         coverage.record(url, {"state": "attempted"})
-        coverage.record(url, {"state": "failed", "errorUrl": url+"?page=2", "reason": "HTTP 503.", "pagesRead": 1})
+        issues = [{"state": "failed", "errorUrl": url+"?page=2", "reason": "HTTP 503."},
+                  {"state": "blocked", "errorUrl": url+"?page=3", "reason": "HTTP 403."}]
+        coverage.record(url, {**issues[0], "pagesRead": 1, "pageIssues": issues})
         row, = coverage.snapshot()
         self.assertEqual((row["cataloguesRead"], row["cataloguesSkipped"]), (1, 0))
-        self.assertEqual(row["siteErrors"], [{"site": "Orpi", "reasons": ["Catalogue · HTTP 503."]}])
+        self.assertEqual(row["siteErrors"], [{"site": "Orpi", "reasons": ["Catalogue · HTTP 403.", "Catalogue · HTTP 503."]}])

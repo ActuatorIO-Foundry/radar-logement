@@ -1,17 +1,20 @@
 import tempfile
 import unittest
+from collections import Counter
+from threading import Lock
 from unittest.mock import patch
 
-from radar.discover import MAX_PER_CATALOGUE, _parking, discover, prioritize_catalogue_links
-from radar.pipeline import REGION_LIMIT, assess_listing, fresh_facts, run
-from radar.public_http import Reply
+from radar.discover import _parking, discover, prioritize_catalogue_links
+from radar.pipeline import assess_listing, fresh_facts, run
+from radar.discover import inspect_listing
+from radar.public_http import AccessError, Reply
 from radar.seed import default_settings
 from radar.store import Store, encode
 
 
 class DiscoverySelectionTests(unittest.TestCase):
     def test_promising_links_beyond_first_catalogue_cards_and_rotation(self):
-        agency = [(f"https://agence.example/{i}", "Appartement studio") for i in range(MAX_PER_CATALOGUE)]
+        agency = [(f"https://agence.example/{i}", "Appartement studio") for i in range(38)]
         t3 = ("https://agence.example/bien", "Appartement F3")
         t3_other_agency = ("https://autre.example/bien", "Appartement 3 pièces")
         no_hint = ("https://autre.example/location/2", "Voir la fiche")
@@ -19,9 +22,9 @@ class DiscoverySelectionTests(unittest.TestCase):
         criteria = {"minBedrooms": 2, "minRooms": 1, "maxRooms": 3}
         first = prioritize_catalogue_links(pools, criteria, [])
         self.assertEqual(first[:3], [t3[0], t3_other_agency[0], no_hint[0]])
-        self.assertEqual(len([url for url in first if "agence.example" in url]), MAX_PER_CATALOGUE)
-        following = prioritize_catalogue_links(pools, criteria, first)
-        self.assertEqual(following[0], agency[-1][0])
+        self.assertEqual(len([url for url in first if "agence.example" in url]), len(agency) + 1)
+        following = prioritize_catalogue_links(pools, criteria, first[:-1])
+        self.assertEqual(following[0], first[-1])
         self.assertIn(no_hint[0], following)
 
     def test_inconclusive_detail_pages_still_participate_in_next_rotation(self):
@@ -44,7 +47,7 @@ class DiscoverySelectionTests(unittest.TestCase):
         profile = {"communes": ["Toulon"], "zones": {"Centre": ["Toulon"]}, "budgetMax": 950}
         details = [{"url": f"https://agence.example/location/{index}", "city": "Toulon",
                     "_inspectedByDiscovery": True, "outcome": "active", "price": 745, "price_basis": "CC"}
-                   for index in range(REGION_LIMIT + 10)]
+                   for index in range(32)]
         raw_duplicate = {"url": details[0]["url"]}
         calls, saved = [], []
         def unexpected_request(url):
@@ -55,6 +58,32 @@ class DiscoverySelectionTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual((stats["verified"], stats["duplicates"], stats["truncated"]), (len(details), 1, 0))
         self.assertEqual({row["url"] for row in saved}, {row["url"] for row in details})
+
+    def test_one_http_read_per_shared_catalogue_and_per_detail_across_sectors_and_saved_stock(self):
+        towns = ["Toulon", "Bandol"]
+        profile = {"communes": towns, "zones": {t: [t] for t in towns}, "criteria": {"propertyType": "apartment"}}
+        shared = "https://www.orpi.com/immobilier-la-cadiere-d-azur/"
+        routes = {t: f"https://www.orpi.com/location-immobiliere-{t.lower()}/louer-appartement/" for t in towns}
+        active = "https://www.orpi.com/annonce-location-appartement-toulon-exemple/"
+        blocked = "https://www.orpi.com/annonce-location-appartement-toulon-autre/"
+        links = f'<a href="{active}">Appartement</a><a href="{blocked}">Maison</a>'
+        calls, lock = Counter(), Lock()
+        def page(url):
+            with lock:
+                calls[url] += 1
+            if url == blocked:
+                raise AccessError("Accès refusé par robots.txt.", "blocked")
+            body = ('<h1>Appartement à louer à Toulon</h1><p>Deux chambres, 2e étage. Loyer 735 € CC.</p>'
+                    if url == active else links)
+            return Reply(url, 200, {}, body)
+        old = [{"origin": "live", "id": "connu", "url": blocked, "city": "Toulon"}]
+        with patch("radar.discover.catalogues", side_effect=lambda z, *a, **k: [shared, routes[z]]), \
+                patch("radar.discover.read_page", side_effect=page):
+            stats = run(profile, old, discover, inspect_listing, lambda *args: None, lambda row: None)
+        self.assertEqual(calls, dict.fromkeys([shared, *routes.values(), active, blocked], 1))
+        self.assertEqual((stats["cataloguesPlanned"], stats["cataloguesAttempted"]), (3, 3))
+        self.assertEqual((stats["detailUrlsConsidered"], stats["detailUrlsChecked"]), (2, 2))
+        self.assertEqual((stats["verified"], stats["blocked"], stats["detailsNotInspected"]), (1, 1, 0))
 
     def test_garage_dimensions_are_conditional_when_a_parking_space_is_enough(self):
         criteria = {"parking": "space", "minGarageLength": 5.2, "minGarageWidth": 2.7,

@@ -32,6 +32,7 @@ class TownCoverage:
     def __init__(self, cities, property_type, checkpoint=None):
         self.owners = direct_catalogue_owners(cities, property_type=property_type)
         self.catalogues = {city: {} for city in cities}
+        self.routes = {}
         self.verified_ids = set()
         self.verified_counts = dict.fromkeys(cities, 0)
         self.errors = {}
@@ -44,13 +45,12 @@ class TownCoverage:
         city = self.owners.get(url)
         state = info["state"]
         with self.lock:
-            if state in CATALOGUE_ERROR_STATES:
-                self._error(info.get("errorUrl") or url, city, "Catalogue", info.get("reason") or "Lecture impossible.")
-            if not city:
-                if state in CATALOGUE_ERROR_STATES:
-                    self._checkpoint()
-                return
-            entry = self.catalogues[city].setdefault(url, {})
+            for issue in info.get("pageIssues") or [info]:
+                if issue["state"] in CATALOGUE_ERROR_STATES:
+                    self._error(issue.get("errorUrl") or url, city, "Catalogue", issue.get("reason") or "Lecture impossible.")
+            entry = self.routes.setdefault(url, {})
+            if city:
+                self.catalogues[city][url] = entry
             if state == "attempted":
                 entry["attempted"] = True
             elif info.get("readDeferred") and not info.get("pagesRead") and not info.get("attemptedBeforeDeferral"):
@@ -84,6 +84,10 @@ class TownCoverage:
     def site_errors(self):
         with self.lock:
             return error_report(self.errors)
+
+    def attempted_catalogues(self):
+        with self.lock:
+            return sum(bool(entry.get("attempted")) for entry in self.routes.values())
 
     def verify(self, city, listing_id):
         with self.lock:

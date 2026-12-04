@@ -174,7 +174,7 @@ class Radar:
             rid = item['id']
             try:
                 self.store.update_run(rid, lambda r: r.update(status='running'))
-                settings = dict(item['settings'], _recentChecks=self.store.recent_checks(), _deferredUrls=self.store.deferred_urls())
+                settings = dict(item['settings'], _recentChecks=self.store.recent_checks())
                 settings['_saveCoverage'] = lambda rows, errors: self.store.update_run(
                     rid, lambda r: r.update(coverage=rows, siteErrors=errors, siteErrorsPartial=True))
                 stats = self.pipeline(settings, self.store.listings(), self.discover, self.inspect, lambda name, status, detail: self.store.event(rid, name, status, detail), self.store.save_listing)

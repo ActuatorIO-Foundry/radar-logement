@@ -2,7 +2,7 @@ import copy
 import threading
 import unittest
 
-from radar.pipeline import assess_listing, normalize_url, run, STOCK_LIMIT
+from radar.pipeline import assess_listing, normalize_url, run
 
 
 SETTINGS = {"zones": {"Ouest": ["Bandol"], "Centre": ["Toulon"], "Est": ["La Crau"]},
@@ -131,13 +131,13 @@ class TestRentalPipeline(unittest.TestCase):
         _, gone = probe(live, {"outcome":"unavailable","reason":"HTTP 410"})
         self.assertEqual(gone[0]["status"], "unavailable")
 
-    def test_rotation_skips_recent_after_inaccessible_and_does_not_forge_live_rows(self):
+    def test_every_saved_listing_is_checked_even_after_the_last_run_was_inconclusive(self):
         old = [dict(id=str(n), url=URL + str(n), origin="baseline", city="Toulon") for n in range(13)]
         failure = {"outcome":"unverified", "reason":"HTTP 503"}
         stats, rows = probe(old, failure, hits=[])
-        self.assertEqual((len(stats["checkedUrls"]), rows), (STOCK_LIMIT, []))
+        self.assertEqual((len(stats["checkedUrls"]), rows), (len(old), []))
         more, _ = probe(old, failure, hits=[], settings=dict(SETTINGS, _recentChecks=stats["checkedUrls"]))
-        self.assertTrue(set(more["checkedUrls"]).isdisjoint(stats["checkedUrls"]))
+        self.assertEqual(set(more["checkedUrls"]), {row["url"] for row in old})
 
     def test_duplicate_equivalent_urls_mirrors_and_false_duplicates(self):
         self.assertEqual(normalize_url(URL + "?id=3&utm_campaign=test#gallery"), URL+"?id=3")
@@ -157,13 +157,26 @@ class TestRentalPipeline(unittest.TestCase):
         self.assertIn(URL,rows[0]["aliases"])
         self.assertEqual(rows[0]["url"],mirror)
 
-    def test_rotating_discovery_limit_and_baseline_status(self):
-        hits = [{"url": URL + str(n),"city":"Toulon"} for n in range(17)]
+    def test_published_url_variants_are_checked_against_their_own_access_rules(self):
+        forbidden = URL + "?utm_source=portail"
+        def inspect(url):
+            if url == forbidden:
+                return {"outcome": "blocked", "siteError": True, "reason": "Accès refusé par robots.txt."}
+            return dict(FULL, url=url)
+        for first, second in [(forbidden, URL), (URL, forbidden)]:
+            with self.subTest(first=first):
+                hits = [{"url": first, "city": "Toulon"}, {"url": second, "city": "Toulon"}]
+                stats, rows = probe(hits=hits, result=inspect)
+                self.assertEqual(stats["checkedUrls"], [first, second])
+                self.assertEqual((stats["verified"], stats["blocked"], stats["detailUrlsChecked"]), (1, 1, 2))
+                self.assertEqual((rows[0]["url"], rows[0]["aliases"]), (URL, [forbidden]))
+
+    def test_every_candidate_in_a_zone_is_checked_and_baseline_status_is_refreshed(self):
+        hits = [{"url": URL + str(n),"city":"Toulon"} for n in range(151)]
         unavailable = {"outcome": "blocked"}
         stats, _ = probe(result=unavailable, hits=hits)
-        self.assertEqual(stats["truncated"], 5)
-        more, _ = probe(result=unavailable, hits=hits, settings=dict(SETTINGS, _recentChecks=stats["checkedUrls"]))
-        self.assertTrue(set(h["url"] for h in hits).issubset(set(stats["checkedUrls"] + more["checkedUrls"])))
+        self.assertEqual((stats["truncated"], stats["detailsNotInspected"]), (0, 0))
+        self.assertEqual(set(stats["checkedUrls"]), {h["url"] for h in hits})
         old = {"origin":"baseline","id":"C01","url":URL,"city":"Toulon","price":745,"priceBasis":"CC",
                "garage":"closed","bedrooms":2,"floor":"2e","longTerm":True,"score":66,"status":"candidate"}
         evidence = {"outcome":"active","url":URL,"city":"Toulon","price":745,"price_basis":"CC"}

@@ -38,7 +38,8 @@ class VarSourceTests(unittest.TestCase):
                 url = urljoin(catalogue, path)
                 page = Page(f'<a href="{path}">Voir le bien</a><a href="{path}?utm_source=test">Consulter</a>'
                             '<a href="/contact">Contact</a>')
-                self.assertEqual(catalogue_links(catalogue, page)[0], [(url, "Voir le bien")])
+                self.assertEqual(catalogue_links(catalogue, page)[0],
+                                 [(url, "Voir le bien"), (url + "?utm_source=test", "Consulter")])
                 title = f"Location appartement T3 à {town}"
                 advert = (f"<title>{title}</title><main><h1>Appartement T3 à {town}</h1>"
                           "<p>Deux chambres, au premier étage. Loyer 700 € charges comprises.</p></main>")

@@ -5,48 +5,25 @@ import hashlib
 import math
 import re
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from threading import Lock
+from urllib.parse import urlsplit
 
+from . import discover as crawler
 from . import preferences, lease
 from .coverage import TownCoverage
 from .discover import PRICE_PARSER_VERSION, discover, inspect_listing, needs_price_recheck
+from .identity import normalize_url
 from .public_http import DNS_FAILURE
-from .sources import fold as fold_text, selected_city
+from .sources import city_match, fold as fold_text, manual_lead, selected_city
 from .store import now
 
-REGION_LIMIT = 12
-STOCK_LIMIT = 6
 UNKNOWN = (None, "", "unknown")
-TRACKING = {"fbclid", "gclid", "msclkid", "xtor", "at_campaign", "at_medium"}
 STATUS = {"active", "unavailable", "blocked", "unverified"}
 
 
 def fold(value):
     return fold_text(value or "")
-
-
-def normalize_url(value):
-    """Enlève le suivi sans effacer les identifiants fonctionnels d'une annonce."""
-    if not isinstance(value, str):
-        return ""
-    try:
-        parts = urlsplit(value.strip())
-        if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
-            return ""
-        host = parts.hostname.lower().removeprefix("www.")
-        port = parts.port
-        if ":" in host:
-            host = f"[{host}]"
-        if port and port != {"http": 80, "https": 443}[parts.scheme]:
-            host += ":" + str(port)
-        query = sorted((k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-                       if not k.lower().startswith("utm_") and k.lower() not in TRACKING)
-        # Certaines applications identifient chaque annonce par une route dans le fragment.
-        fragment = parts.fragment if parts.fragment.startswith(("/", "!/")) else ""
-        return urlunsplit(("https", host, parts.path.rstrip("/") or "/", urlencode(query), fragment))
-    except ValueError:
-        return ""
 
 
 def all_urls(row):
@@ -332,6 +309,19 @@ def changed(old, updated, outcome):
     return False
 
 
+def catalogue_plan(zones, property_type, municipal_owners):
+    """Assign a shared agency once; keep a town-specific route with its own zone."""
+    catalogues = {zone: dict.fromkeys(crawler.catalogues(zone, cities, property_type=property_type))
+                  for zone, cities in zones.items()}
+    town_zones = {city: zone for zone, cities in zones.items() for city in cities}
+    assigned = {}
+    for zone, urls in catalogues.items():
+        for url in urls:
+            if url not in assigned or town_zones.get(municipal_owners.get(url)) == zone:
+                assigned[url] = zone
+    return {zone: [url for url in urls if assigned[url] == zone] for zone, urls in catalogues.items()}
+
+
 def run(settings, known, discover_fn, inspect_fn, emit, save):
     stats = dict(status="failed", discovered=0, verified=0, new=0, changed=0, failures=0,
                  blocked=0, unverified=0, unavailable=0, outside=0, duplicates=0,
@@ -344,7 +334,37 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
         return stats
     zone_diagnostics = {z: {} for z in zones}
     criteria = settings.get("criteria", {})
-    coverage = TownCoverage(allowed.values(), criteria.get("propertyType", "any"), settings.get("_saveCoverage"))
+    property_type = criteria.get("propertyType", "any")
+    coverage = TownCoverage(allowed.values(), property_type, settings.get("_saveCoverage"))
+    catalogues = catalogue_plan(zones, property_type, coverage.owners) if discover_fn is discover else {}
+    reads, read_lock = {}, Lock()
+
+    def inspect_once(url):
+        # A future lets other zones reuse an in-flight check without holding the
+        # lock during HTTP. Each worker annotates its own copy of the parsed row.
+        with read_lock:
+            # Access rules may differ for the slash, query or exact hostname.
+            future = reads.get(url)
+            first = future is None
+            if first:
+                reads[url] = future = Future()
+        if first:
+            try:
+                if inspect_fn is inspect_listing:
+                    result = inspect_fn(url, communes=settings.get("communes", []))
+                else:
+                    result = inspect_fn(url)
+                if not isinstance(result, dict) or result.get("outcome") not in STATUS:
+                    raise ValueError("Format de réponse inconnu")
+                future.set_result(dict(result, url=result.get("url") or url))
+            except Exception as exc:
+                future.set_result({"outcome": "unverified", "siteError": True, "url": url,
+                                   "reason": f"Lecture impossible ({type(exc).__name__})."})
+            except BaseException as exc:
+                future.set_exception(exc)
+                raise
+        return future.result().copy()
+
     dns_domains = set()
     def warn(msg):
         # La découverte et l’inspection transmettent le même diagnostic, préfixé par leur URL.
@@ -361,9 +381,10 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
         def progress(detail):
             emit(stage, "running", str(detail))
         if discover_fn is discover:
-            return discover_fn(zone, cities, progress, property_type=criteria.get("propertyType", "any"),
+            return discover_fn(zone, cities, progress, property_type=property_type,
                                criteria=criteria, recent_checks=settings.get("_recentChecks", ()),
-                               diagnostics=zone_diagnostics[zone], deferred_urls=settings.get("_deferredUrls", ()),
+                               diagnostics=zone_diagnostics[zone], catalogue_urls=catalogues[zone],
+                               detail_reader=inspect_once if inspect_fn is inspect_listing else None,
                                on_catalogue=coverage.record, allowed_cities=settings.get("communes", []))
         return discover_fn(zone, cities, progress)
     gathered = {}
@@ -384,9 +405,9 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
             for url, problem in report.get("detailErrors", {}).items():
                 coverage.detail_error(url, selected_city(problem.get("city"), allowed), problem["reason"])
                 if problem["outcome"] == "blocked":
-                    blocked_urls.add(normalize_url(url))
-            uncertain_urls.update(normalize_url(url) for url in report.get("detailUncertain", ()))
-            uninspected_urls.update(normalize_url(url) for url in report.get("uninspectedDetails", ()))
+                    blocked_urls.add(url)
+            uncertain_urls.update(report.get("detailUncertain", ()))
+            uninspected_urls.update(report.get("uninspectedDetails", ()))
             for message in warnings:
                 warn(f"{zone} · {message}")
             emit("Recherche " + zone, "warning" if warnings else "completed",
@@ -400,12 +421,12 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                 row.get("checkedAt") or "", row.get("id") or "")
     targets = []
     by_key = {}
-    quota_used = dict.fromkeys(zones, 0)
-    candidates = [(zone, row) for zone in zones for row in gathered.get(zone, []) if isinstance(row, dict)]
+    candidates = [row for zone in zones for row in gathered.get(zone, []) if isinstance(row, dict)]
     def needs_inspection(row):
         return row.get("_inspectedByDiscovery") is not True or row.get("outcome") != "active"
+    active_sources = {row["url"]: row for row in candidates if not needs_inspection(row) and row.get("url")}
     # Prefer the verified detail when another source supplied a bare link to the same property.
-    for zone, candidate in sorted(candidates, key=lambda pair: (needs_inspection(pair[1]), rotation(pair[1]))):
+    for candidate in sorted(candidates, key=lambda row: (needs_inspection(row), rotation(row))):
         if not normalize_url(candidate.get("url")):
             continue
         keys = identity_keys(candidate)
@@ -415,12 +436,6 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
             by_key.update({k: existing for k in keys})
             stats["duplicates"] += 1
             continue
-        if needs_inspection(candidate):
-            if quota_used[zone] >= REGION_LIMIT:
-                stats["truncated"] += 1
-                uninspected_urls.add(normalize_url(candidate["url"]))
-                continue
-            quota_used[zone] += 1
         chosen = dict(candidate)
         targets.append(chosen)
         by_key.update({k: chosen for k in keys})
@@ -430,49 +445,22 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
     removed = {url: reason for report in zone_diagnostics.values() for url, reason in report.get("retiredListings", {}).items()}
     retired_urls = set(removed)
     retired_urls.update(url for report in zone_diagnostics.values() for url in report.get("retiredCatalogues", []))
-    deferred = set(settings.get("_deferredUrls", ()))
-    # Apply freshly observed withdrawals to saved listings even when their turn
-    # in the ordinary stock rotation is later. Other aliases may still be live.
-    for url in removed:
-        old = lookup(index, {"url": url})
-        if (old and old.get("origin") != "manual" and selected_city(old.get("city"), allowed)
-                and not any(k in by_key for k in identity_keys(old))):
-            targets.append(old)
-            by_key.update({k: old for k in identity_keys(old)})
-    saved_stock = 0
     for old in sorted(known, key=lambda row: (not needs_price_recheck(row), rotation(row))):
         if old.get("origin") == "manual":
             continue
-        if saved_stock >= STOCK_LIMIT:
-            break
         if not selected_city(old.get("city"), allowed) or not normalize_url(old.get("url")):
             continue
-        if all_urls(old) <= deferred:
-            continue
         keys = identity_keys(old)
-        if any(k in by_key for k in keys):
+        existing = next((by_key[k] for k in keys if k in by_key), None)
+        if existing is not None:
+            existing["aliases"] = sorted((all_urls(existing) | all_urls(old)) - {existing["url"]})
+            by_key.update({k: existing for k in keys})
             continue
-        targets.append(old)
-        by_key.update({k: old for k in keys})
-        saved_stock += 1
+        saved = dict(old)
+        targets.append(saved)
+        by_key.update({k: saved for k in keys})
     emit("Vérification des fiches", "running", f"{len(targets)} fiche(s) individuelles à contrôler.")
-    def inspect_one(url):
-        if url in removed:
-            return {"outcome": "unavailable", "reason": removed[url], "url": url}
-        try:
-            if inspect_fn is inspect_listing:
-                result = inspect_fn(url, communes=settings.get("communes", []))
-            else:
-                result = inspect_fn(url)
-            if not isinstance(result, dict) or result.get("outcome") not in STATUS:
-                raise ValueError("Format de réponse inconnu")
-            return dict(result, url=result.get("url") or url)
-        except Exception as exc:
-            return {"outcome": "unverified", "siteError": True, "reason": f"Lecture impossible ({type(exc).__name__})."}
     def inspect(target):
-        if (id(target) in current_discovery and target.get("_inspectedByDiscovery") is True
-                and target.get("outcome") == "active"):
-            return target, [target["url"]], []
         old = lookup(read_index, target)
         if old and old.get("origin") == "manual":
             old = None  # Les alias saisis par l’utilisateur ne sont jamais visités.
@@ -480,19 +468,23 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
         attempted = []
         errors = []
         best = None
-        seen_keys = set()
+        active = None
         for url in urls:
-            key = normalize_url(url)
-            if key in seen_keys or url in deferred:
-                continue
-            seen_keys.add(key)
-            outcome = inspect_one(url)
+            if url in active_sources:
+                outcome = active_sources[url]
+            elif url in removed:
+                outcome = {"outcome": "unavailable", "reason": removed[url], "url": url}
+            else:
+                outcome = inspect_once(url)
             if outcome.get("readDeferred"):
                 errors.append((url, outcome))
                 continue
             attempted.append(url)
             if outcome["outcome"] == "active":
-                return outcome, attempted, errors
+                if active is None or (not selected_city(active.get("city"), allowed)
+                                      and selected_city(outcome.get("city"), allowed)):
+                    active = outcome
+                continue
             if outcome["outcome"] in ("blocked", "unverified"):
                 errors.append((url, outcome))
                 best = outcome
@@ -500,7 +492,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                 errors.append((url, outcome))
                 if best is None:
                     best = outcome
-        return best, attempted, errors
+        return active or best, attempted, errors
     read_index = index.copy()
     pending = {}
     verified = set()
@@ -511,7 +503,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
             stats["checkedUrls"].extend(attempted)
             for failed_url, failed in errors:
                 if failed.get("readDeferred"):
-                    uninspected_urls.add(normalize_url(failed_url))
+                    uninspected_urls.add(failed_url)
                     continue
                 if failed["outcome"] == "unavailable":
                     retired_urls.add(failed_url)
@@ -519,9 +511,9 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                 reason = failed.get("reason") or failed["outcome"]
                 if failed["outcome"] == "blocked":
                     if failed.get("siteError", True):
-                        blocked_urls.add(normalize_url(failed_url))
+                        blocked_urls.add(failed_url)
                 else:
-                    uncertain_urls.add(normalize_url(failed_url))
+                    uncertain_urls.add(failed_url)
                 if failed.get("siteError", failed["outcome"] == "blocked"):
                     coverage.detail_error(failed_url, selected_city(failed.get("city"), allowed), reason)
                 warn(f"{failed_url} · {reason}")
@@ -536,7 +528,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
             elif outcome == "active":
                 city = source.get("city") or (candidate.get("city") if id(candidate) in current_discovery else None)
                 if not city:
-                    uncertain_urls.add(normalize_url(candidate["url"]))
+                    uncertain_urls.add(candidate["url"])
                     warn(f"{candidate['url']} · Commune non établie lors de la lecture.")
                     continue
                 if not selected_city(city, allowed):
@@ -579,6 +571,9 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
     stats["unavailable"] = len(retired - verified)
     stats["retiredUrls"] = sorted(retired_urls)
     stats["coverage"] = coverage.snapshot()
+    if discover_fn is discover:
+        stats["cataloguesPlanned"] = sum(len(urls) for urls in catalogues.values())
+        stats["cataloguesAttempted"] = coverage.attempted_catalogues()
     for row in stats["coverage"]:
         if row["city"] in incomplete_cities:
             row["siteErrorsPartial"] = True
@@ -591,17 +586,51 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                   and all(row["cataloguesRead"] for row in stats["coverage"]))
     discovered_urls = (url for report in zone_diagnostics.values() for url in report.get("attemptedDetails", ()))
     stats["checkedUrls"] = list(dict.fromkeys([*discovered_urls, *stats["checkedUrls"]]))
-    uninspected_urls.difference_update(normalize_url(url) for url in stats["checkedUrls"])
+    checked = set(stats["checkedUrls"])
+    uninspected_urls.difference_update(checked)
     stats["detailsNotInspected"] = len(uninspected_urls)
+    stats["detailUrlsChecked"] = len(checked)
+    stats["detailUrlsConsidered"] = len(checked) + len(uninspected_urls)
+    resolved = {normalize_url(url) for _, row in pending.values() if row.get("verification") == "active"
+                for url in all_urls(row)}
+    leads = {}
+    for url, future in reads.items():
+        result = future.result()
+        if normalize_url(url) in resolved or result["outcome"] == "unavailable":
+            continue
+        reason = result.get("reason") or "Lecture à confirmer."
+        if result["outcome"] == "active":
+            if city_match(result.get("city"), allowed) is not None:
+                continue
+            reason = "La commune du logement reste à confirmer."
+        lead = manual_lead(url, reason)
+        if lead:
+            leads[url] = lead
+    stats["detailLeads"] = sorted(leads.values(), key=lambda item: (item["site"], item["url"]))
     if not targets and dns_domains:
         emit("Vérification des fiches", "warning", "La collecte n’a fourni aucun lien à vérifier après les erreurs DNS.")
     else:
         emit("Vérification des fiches", "warning" if stats["blocked"] or stats["unverified"] else "completed",
              f"{stats['verified']} fiche(s) publiée(s), {stats['unavailable']} retrait(s), {stats['blocked']} accès bloqué(s), {stats['unverified']} contrôle(s) incertain(s).")
-    if stats["truncated"]:
-        warn(f"{stats['truncated']} lien(s) au-delà de la limite régionale de {REGION_LIMIT}.")
+    delayed_catalogues = sum(state in {"deferred", "skipped"} for state in catalogue_states)
+    incomplete = stats["detailsNotInspected"] or delayed_catalogues
     if stats["verified"]:
-        stats["status"] = "partial" if stats["failures"] or not stats["discovered"] else "completed"
+        stats["status"] = "partial" if incomplete or stats["failures"] or not stats["discovered"] else "completed"
+        if stats["status"] == "partial":
+            details = [f"{stats['verified']} fiche(s) vérifiée(s)."]
+            if stats["detailsNotInspected"]:
+                details.append(f"{stats['detailsNotInspected']} lien(s) de fiche en attente de lecture.")
+            if delayed_catalogues:
+                details.append(f"{delayed_catalogues} catalogue(s) avec une lecture différée.")
+            if stats["siteErrors"]:
+                details.append(f"{len(stats['siteErrors'])} site(s) avec une erreur de lecture ou un accès refusé.")
+            if not stats["discovered"]:
+                details.append("Seuls les logements déjà enregistrés ont pu être vérifiés.")
+            elif len(details) == 1:
+                details.append("Le journal détaille les pages dont le résultat reste incertain.")
+            stats["summary"] = " ".join(details)
+    elif incomplete:
+        stats.update(status="partial", error="Certaines lectures restent en attente. Aucun logement du périmètre n’a pu être confirmé.")
     elif stats["unavailable"] or stats["outside"]:
         stats.update(status="partial", error="Aucune fiche publiée dans le périmètre lors du contrôle des liens.")
     elif only_empty and not stats["failures"] and not any(report.get("attemptedDetails") for report in zone_diagnostics.values()):

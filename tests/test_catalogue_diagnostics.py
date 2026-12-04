@@ -1,15 +1,11 @@
 """Catalogue coverage and real listing removals carry independent evidence."""
-from datetime import datetime, timedelta, timezone
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from radar import discover, public_http
 from radar.pipeline import run
 from radar.public_http import AccessError, Reply
-from radar.seed import default_settings
 from radar.sources import fold
-from radar.store import Store
 
 CAT = "https://www.orpi.com/location-immobiliere-evenos/louer-maison/"
 DETAIL = "https://www.orpi.com/annonce-location-maison-t3-toulon-exemple/"
@@ -21,7 +17,7 @@ def scan(html="", *, start=CAT, final=None, cities=("Évenos",), seen=(), deferr
     reply = Reply(final or start, 200, {"Content-Type": "text/html"}, html)
     with patch.object(discover, "read_page", return_value=reply, side_effect=error) as read:
         result = discover.scan_catalogue(start, cities, {fold(c): c for c in cities}, set(seen),
-                                          set(deferred), set(), float("inf"),
+                                          set(deferred),
                                           lambda u, state: observed.append((u, state["state"])))
     return *result, read.call_count, observed
 
@@ -85,35 +81,19 @@ class CatalogueDiagnosticsTests(unittest.TestCase):
                      patch.object(public_http, "_request", side_effect=replies):
                     self.assertEqual(discover.inspect_listing(DETAIL)["outcome"], expected)
 
-    def test_withdrawn_url_waits_then_expires_and_clearing_drops_its_history(self):
-        with TemporaryDirectory() as directory:
-            store = Store(directory, [], default_settings())
-            store.update_settings({"communes": ["Toulon"]})
-            item = store.create_run()
-            today = datetime.now(timezone.utc)
-            store.update_run(item["id"], lambda r: r.update(status="partial", finishedAt=today.isoformat(), retiredUrls=[CAT, DETAIL]))
-            self.assertEqual(store.deferred_urls(), {CAT, DETAIL})
-            self.assertNotIn("retiredUrls", store.runs()[0])
-            self.assertEqual(Store(directory, [], default_settings()).deferred_urls(), {CAT, DETAIL})
-            store.update_run(item["id"], lambda r: r.update(finishedAt=(today - timedelta(days=8)).isoformat()))
-            self.assertEqual(store.deferred_urls(), set())
-            store.update_run(item["id"], lambda r: (r.pop("retiredUrls"), r.update(finishedAt=today.isoformat(),
-                             stats={"warnings":[f"Centre · {C21} : HTTP 410.", "Aucune fiche."]})))
-            self.assertEqual(store.deferred_urls(), {C21})
-            store.clear_search()
-            self.assertEqual(store.deferred_urls(), set())
-
-    def test_rotation_skips_dead_stock_but_can_check_a_syndication_alias(self):
+    def test_manual_search_rechecks_previous_withdrawals_and_their_syndication_alias(self):
         known = dict(id="old", city="Toulon", origin="live", status="unavailable", url=DETAIL, verification="unavailable")
-        settings = dict(communes=["Toulon"], zones={"Centre": ["Toulon"]}, _deferredUrls=[DETAIL])
+        settings = dict(communes=["Toulon"], zones={"Centre": ["Toulon"]})
         alias = "https://www.orpi.com/annonce-location-maison-t3-toulon-autre/"
         for aliases in ([], [alias]):
             visited, saved = [], []
             def inspect(url):
                 visited.append(url)
+                if url == DETAIL:
+                    return dict(outcome="unavailable", url=url, reason="HTTP 410.")
                 return dict(outcome="active", url=url, city="Toulon", title="Maison")
             stats = run(settings, [dict(known, aliases=aliases)], lambda *args: ([], []), inspect,
                         lambda *args: None, saved.append)
-            self.assertEqual(visited, aliases)
-            self.assertEqual(stats["unavailable"], 0)
-            self.assertEqual(len(saved), len(aliases))
+            self.assertEqual(visited, [DETAIL, *aliases])
+            self.assertEqual(stats["unavailable"], 0 if aliases else 1)
+            self.assertEqual(len(saved), 1)

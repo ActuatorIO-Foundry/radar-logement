@@ -1,12 +1,11 @@
 """Durable state for the service and its read-only monitoring endpoints."""
 from __future__ import annotations
 import json
-import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from . import __version__, preferences
 from . import localities
@@ -140,6 +139,8 @@ class Store:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS listings(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS manual_listing_candidates ON listings(id)
+                    WHERE instr(payload, '"manual"') > 0;
                 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL);
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_run ON runs((1))
                     WHERE status IN ('queued','running');
@@ -263,8 +264,9 @@ class Store:
             if row.get('origin') == 'live':
                 keys = {normalize_url(url) for url in all_urls(row)}
                 if keys:
-                    # Additions manuelles et résultats d'une recherche partagent ce verrou.
-                    for (payload,) in db.execute('SELECT payload FROM listings'):
+                    # The partial index also supports SQLite builds without JSON1.
+                    # The token may occur in another field, so verify the decoded origin.
+                    for (payload,) in db.execute("""SELECT payload FROM listings WHERE instr(payload, '"manual"') > 0"""):
                         other = json.loads(payload)
                         if other.get('origin') == 'manual' and any(normalize_url(url) in keys for url in all_urls(other)):
                             return False
@@ -295,29 +297,6 @@ class Store:
         with self.connection() as db:
             rows = list(db.execute("SELECT payload FROM runs WHERE status IN ('completed','partial','failed') ORDER BY rowid DESC LIMIT 50"))
         return [url for payload, in reversed(rows) for url in json.loads(payload).get('checkedUrls', [])]
-
-    def deferred_urls(self):
-        """A withdrawal is specific to its URL. Recheck after a week in case it is republished."""
-        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
-        retired = set()
-        with self.connection() as db:
-            for payload, in db.execute("SELECT payload FROM runs WHERE status IN ('completed','partial','failed') ORDER BY rowid DESC"):
-                item = json.loads(payload)
-                try:
-                    finished = datetime.fromisoformat(item['finishedAt'])
-                    if finished < cutoff:
-                        break
-                except (KeyError, ValueError, TypeError):
-                    continue
-                if 'retiredUrls' in item:
-                    retired.update(item['retiredUrls'])
-                else:
-                    # In 1.3 the only stored evidence for a withdrawn catalogue was this exact diagnostic.
-                    for message in item.get('stats', {}).get('warnings', []):
-                        gone = re.fullmatch(r'(?:[^·]* · )?(https://[^\s]+) : HTTP 410\.', str(message))
-                        if gone:
-                            retired.add(gone[1])
-        return retired
 
     def create_run(self):
         with self.connection() as db:

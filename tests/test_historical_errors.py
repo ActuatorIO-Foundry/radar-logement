@@ -15,6 +15,14 @@ ROBOTS = "Accès refusé par robots.txt."
 
 
 class HistoricalErrorsTests(unittest.TestCase):
+    def test_only_documented_original_detail_urls_are_available_to_open(self):
+        run = {"status": "partial", "stats": {"siteErrors": [], "warnings": [
+            f"Ouest · {ORPI} : {ROBOTS}", f"Ouest · {ORPI} : {ROBOTS}",
+            f"Ouest · {C21} : HTTP 410.", f"Ouest · {ORPI.replace('https://', 'https://x@')} : {ROBOTS}",
+        ]}}
+        annotate_historical_errors(run)
+        self.assertEqual(run["stats"]["detailLeads"], [{"site": "Orpi", "url": ORPI, "reason": ROBOTS}])
+
     def test_only_documented_errors_count_and_shared_sources_stay_unattributed(self):
         run = {"status": "partial", "stats": {"warnings": [
             f"Ouest · {ORPI} : {ROBOTS}", f"{ORPI} · {ROBOTS}",

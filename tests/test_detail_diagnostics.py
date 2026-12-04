@@ -18,6 +18,7 @@ class DetailDiagnosticsTests(unittest.TestCase):
             urls[4]: "<h1>Appartement en location</h1><p>Loyer 730 € CC. Deux chambres individuelles.</p>",
             urls[5]: "<h1>Vente appartement à Toulon</h1><p>Bien disponible à la vente.</p>",
             urls[6]: Reply(catalogue, 200, {}, cards),
+            urls[7]: ReadDeferred(),
         }
 
         def read(url):
@@ -28,8 +29,7 @@ class DetailDiagnosticsTests(unittest.TestCase):
 
         diagnostics = {}
         with patch.object(discover, "catalogues", return_value=[catalogue]), \
-                patch.object(discover, "read_page", side_effect=read), \
-                patch.object(discover, "MIN_EXTRA_OFFERS", 0), patch.object(discover, "MAX_OFFERS", 7):
+                patch.object(discover, "read_page", side_effect=read):
             discover.discover("Centre", ["Toulon"], lambda *_: None, diagnostics=diagnostics)
 
         self.assertEqual(diagnostics["attemptedDetails"], urls[:7])
@@ -47,8 +47,8 @@ class DetailDiagnosticsTests(unittest.TestCase):
         responses = [Reply(url, 200, {}, f'<h1>Locations à Toulon</h1><a rel="next" href="{following}">Suite</a>'),
                      AccessError("HTTP 503.")]
         with patch.object(discover, "read_page", side_effect=responses):
-            _, info, _ = discover.scan_catalogue(url, ["Toulon"], {"toulon": "Toulon"}, set(), set(), set(),
-                                                float("inf"), lambda *_: None)
+            _, info, _ = discover.scan_catalogue(url, ["Toulon"], {"toulon": "Toulon"}, set(), set(),
+                                                lambda *_: None)
         self.assertEqual((info["pagesRead"], info["errorUrl"], info["state"]), (1, following, "failed"))
 
     def test_empty_detail_and_manual_only_portal_are_distinguished(self):
@@ -61,10 +61,10 @@ class DetailDiagnosticsTests(unittest.TestCase):
         read.assert_not_called()
         self.assertEqual((manual["outcome"], manual["siteError"]), ("blocked", False))
 
-    def test_preexisting_host_delay_does_not_send_a_request_or_cache_a_robots_error(self):
+    def test_unrepresentable_host_delay_does_not_send_a_request_or_cache_a_robots_error(self):
         url = "https://www.orpi.com/annonce-location-appartement-toulon-exemple/"
         host = "www.orpi.com"
-        with patch.dict(public_http._CACHE, clear=True), patch.dict(public_http._NEXT, {host: 100}), \
+        with patch.dict(public_http._CACHE, clear=True), patch.dict(public_http._NEXT, {host: float('inf')}), \
                 patch.object(public_http.time, "monotonic", return_value=0), patch.object(public_http, "_connection") as connect:
             row = discover.inspect_listing(url)
             self.assertTrue(row["readDeferred"])
@@ -100,8 +100,8 @@ class DetailDiagnosticsTests(unittest.TestCase):
                 ([first_page, ReadDeferred()], True, 1),
             ]:
                 with self.subTest(started=started, read=read), patch.object(public_http, "_request", side_effect=pages):
-                    _, info, warnings = discover.scan_catalogue(url, ["Toulon"], {"toulon": "Toulon"}, set(), set(), set(),
-                                                              float("inf"), lambda *_: None)
+                    _, info, warnings = discover.scan_catalogue(url, ["Toulon"], {"toulon": "Toulon"}, set(), set(),
+                                                              lambda *_: None)
                     self.assertTrue(info["readDeferred"])
                     self.assertEqual((info["state"], info["attemptedBeforeDeferral"], info["pagesRead"]),
                                      ("deferred", started, read))

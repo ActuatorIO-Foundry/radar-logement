@@ -3,7 +3,7 @@ import re
 from collections import defaultdict
 
 from .coverage import error_report
-from .sources import PUBLISHERS, is_detail, publisher
+from .sources import PUBLISHERS, is_detail, manual_lead, publisher
 
 
 # Les versions 1.0–1.4 écrivaient « Zone · URL : motif » lors de la découverte
@@ -33,8 +33,22 @@ def _read_error(reason, detail):
 
 def annotate_historical_errors(run):
     stats = run.get("stats")
-    if (run.get("status") not in {"completed", "partial", "failed", "interrupted"} or not isinstance(stats, dict)
-            or "siteErrors" in stats or "siteErrors" in run):
+    if run.get("status") not in {"completed", "partial", "failed", "interrupted"} or not isinstance(stats, dict):
+        return
+    if "detailLeads" not in stats:
+        leads = {}
+        for warning in stats.get("warnings", []):
+            match = _URL_WARNING.fullmatch(warning) if isinstance(warning, str) else None
+            if not match:
+                continue
+            url, reason = match.groups()
+            if _read_error(reason, True) or reason.startswith(("commune non vérifiée", "commune homonyme")):
+                lead = manual_lead(url, reason)
+                if lead:
+                    leads.setdefault(url, lead)
+        if leads:
+            stats["detailLeads"] = list(leads.values())
+    if "siteErrors" in stats or "siteErrors" in run:
         return
     totals = defaultdict(set)
     remaining = defaultdict(set)
