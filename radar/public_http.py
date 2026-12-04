@@ -20,7 +20,8 @@ from .sources import HOSTS
 
 AGENT = "LogementRadar"
 DNS_FAILURE = "Résolution DNS impossible pour "
-TIMEOUT = 4
+CONNECT_TIMEOUT = 8
+READ_TIMEOUT = 15
 BODY_LIMIT = 2_500_000
 ROBOTS_LIMIT = 512_000
 _LOCKS = {host: threading.Lock() for host in HOSTS}
@@ -53,6 +54,10 @@ class AccessError(Exception):
         self.outcome = outcome
         self.status = status
         self.url = url
+
+
+class _TransportTimeout(AccessError):
+    """An idempotent GET may repeat its timed-out connection or response read once."""
 
 
 class SourceRestricted(AccessError):
@@ -110,7 +115,7 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
     def connect(self):
         # Connect to the vetted address itself. TLS still checks the original hostname.
         errors = []
-        end = time.monotonic() + TIMEOUT
+        end = time.monotonic() + self.timeout
         for family, kind, proto, _, addr in _addresses(self.host):
             with_socket = socket.socket(family, kind, proto)
             try:
@@ -121,6 +126,9 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
                 with_socket.connect(addr)
                 self.sock = _CONTEXT.wrap_socket(with_socket, server_hostname=self.host)
                 return
+            except ssl.SSLError:
+                with_socket.close()
+                raise
             except OSError as exc:
                 with_socket.close()
                 errors.append(exc)
@@ -132,7 +140,7 @@ def _connection(host):
     routes = getproxies()
     proxy = routes.get("https") or routes.get("all")
     if not proxy or proxy_bypass(host + ":443"):
-        return _PinnedHTTPS(host, timeout=TIMEOUT, context=_CONTEXT)
+        return _PinnedHTTPS(host, timeout=CONNECT_TIMEOUT, context=_CONTEXT)
     if "://" not in proxy:
         proxy = "http://" + proxy
     try:
@@ -149,7 +157,7 @@ def _connection(host):
     if parsed.username is not None:
         credentials = unquote_to_bytes(parsed.username) + b":" + unquote_to_bytes(parsed.password or "")
         headers["Proxy-Authorization"] = "Basic " + base64.b64encode(credentials).decode("ascii")
-    conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=TIMEOUT, context=_CONTEXT)
+    conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=CONNECT_TIMEOUT, context=_CONTEXT)
     conn.set_tunnel(host, 443, headers=headers)
     return conn
 
@@ -208,16 +216,25 @@ def _request(url, limit, delay=0.35):
         if pause > 0:
             time.sleep(pause)
         conn = _connection(host)
+        phase = "connexion HTTPS"
         try:
-            conn.request("GET", p.path + ("?" + p.query if p.query else ""), headers={
-                "User-Agent": AGENT + "/1.0", "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.2",
-                "Accept-Encoding": "identity", "Connection": "close",
-            })
+            conn.connect()
+            # Direct and proxied TLS sockets get a fresh I/O timeout after the handshake.
+            conn.sock.settimeout(READ_TIMEOUT)
+            try:
+                conn.request("GET", p.path + ("?" + p.query if p.query else ""), headers={
+                    "User-Agent": AGENT + "/1.0", "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.2",
+                    "Accept-Encoding": "identity", "Connection": "close",
+                })
+            except TimeoutError:
+                raise AccessError("Délai dépassé pendant l’envoi de la requête.") from None
+            phase = "lecture des en-têtes HTTP"
             resp = conn.getresponse()
             raw = b""
             if resp.status == 200:
                 if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
                     raise AccessError("Encodage de transport non pris en charge.")
+                phase = "lecture du contenu HTTP"
                 raw = resp.read(limit + 1)
                 if len(raw) > limit:
                     raise AccessError("Page trop volumineuse.")
@@ -233,6 +250,8 @@ def _request(url, limit, delay=0.35):
             except LookupError:
                 body = raw.decode("utf-8", errors="replace")
             return Reply(url, resp.status, resp.headers, body)
+        except TimeoutError:
+            raise _TransportTimeout(f"Délai dépassé pendant la {phase}.") from None
         except (OSError, http.client.HTTPException) as exc:
             raise _transport_error(exc) from None
         finally:
@@ -306,6 +325,20 @@ class Rules:
 _REDIRECTS = (301, 302, 303, 307, 308)
 
 
+def _retry_timeout(operation, *args):
+    try:
+        return operation(*args)
+    except _TransportTimeout:
+        pass
+    try:
+        return operation(*args)
+    except _TransportTimeout as exc:
+        raise AccessError(f"{exc} Échec après 2 tentatives.") from None
+    except ReadDeferred as exc:
+        exc.request_started = True
+        raise
+
+
 def _rules(host):
     with _ROBOT_LOCKS[host]:
         entry = _CACHE.get(host)
@@ -315,7 +348,7 @@ def _rules(host):
             url = f"https://{host}/robots.txt"
             try:
                 for _ in range(4):
-                    r = _request(url, ROBOTS_LIMIT)
+                    r = _retry_timeout(_request, url, ROBOTS_LIMIT)
                     if r.status not in _REDIRECTS:
                         break
                     url = safe_url(urljoin(url, r.headers.get("Location", "")))
@@ -345,6 +378,23 @@ def _rules(host):
         return result
 
 
+def _permitted_page(url, redirected):
+    p = urlsplit(network_url(url))
+    rules = _rules(p.hostname)
+    path_query = p.path + ("?" + p.query if p.query else "")
+    rule = rules.blocking_rule(path_query)
+    decoded = unquote(path_query)
+    if rule is None and decoded != path_query:
+        rule = rules.blocking_rule(decoded)
+    if rule is not None:
+        # The destination may contain tracking values, access tokens or a saved search.
+        destination = urlunsplit((p.scheme, p.netloc, p.path, "", ""))
+        stage = "après redirection" if redirected else "à l’adresse initiale"
+        raise AccessError(f"Accès refusé par robots.txt {stage} sur {destination} (Disallow: {rule}).",
+                          "blocked", url=destination)
+    return _request(url, BODY_LIMIT, rules.delay)
+
+
 def read_page(url):
     url = network_url(url)
     visited = set()
@@ -352,23 +402,10 @@ def read_page(url):
         if url in visited:
             raise AccessError("Boucle de redirections.")
         visited.add(url)
-        p = urlsplit(url)
         try:
-            rules = _rules(p.hostname)
-            path_query = p.path + ("?" + p.query if p.query else "")
-            rule = rules.blocking_rule(path_query)
-            decoded = unquote(path_query)
-            if rule is None and decoded != path_query:
-                rule = rules.blocking_rule(decoded)
-            if rule is not None:
-                # The destination may contain tracking values, access tokens or a saved search.
-                destination = urlunsplit((p.scheme, p.netloc, p.path, "", ""))
-                stage = "après redirection" if len(visited) > 1 else "à l’adresse initiale"
-                raise AccessError(f"Accès refusé par robots.txt {stage} sur {destination} (Disallow: {rule}).",
-                                  "blocked", url=destination)
-            reply = _request(url, BODY_LIMIT, rules.delay)
+            reply = _retry_timeout(_permitted_page, url, len(visited) > 1)
         except ReadDeferred as exc:
-            exc.request_started = len(visited) > 1
+            exc.request_started = exc.request_started or len(visited) > 1
             raise
         if reply.status in _REDIRECTS:
             location = reply.headers.get("Location")
