@@ -34,6 +34,13 @@ class AccessError(Exception):
         self.url = url
 
 
+class ReadDeferred(AccessError):
+    """The host delay is still active; no request was sent for this page."""
+    def __init__(self):
+        super().__init__("Lecture différée pour respecter le délai entre deux requêtes.", "blocked")
+        self.request_started = False
+
+
 def safe_url(url):
     if not isinstance(url, str) or len(url) > 2500 or re.search(r"[\x00-\x20\\\x7f]", url):
         raise AccessError("URL invalide.")
@@ -162,7 +169,7 @@ def _request(url, limit, delay=0.35):
     with _LOCKS[host]:
         pause = _NEXT.get(host, 0) - time.monotonic()
         if pause > 3:
-            raise AccessError("Source en temporisation (politesse ou Retry-After).", "blocked")
+            raise ReadDeferred()
         if pause > 0:
             time.sleep(pause)
         conn = _connection(host)
@@ -278,6 +285,9 @@ def _rules(host):
                     raise AccessError("robots.txt renvoie une page HTML ; parcours suspendu.", "blocked")
                 else:
                     result = Rules(r.body)
+            except ReadDeferred:
+                # The host clock determines the next attempt; a cooldown is not a robots.txt error.
+                raise
             except AccessError as exc:
                 result = exc
             _CACHE[host] = (time.monotonic() + (90 if isinstance(result, AccessError) else 3600), result)
@@ -294,11 +304,15 @@ def read_page(url):
             raise AccessError("Boucle de redirections.")
         visited.add(url)
         p = urlsplit(url)
-        rules = _rules(p.hostname)
-        path_query = p.path + ("?" + p.query if p.query else "")
-        if not rules.permits(path_query) or not rules.permits(unquote(path_query)):
-            raise AccessError("Accès refusé par robots.txt.", "blocked")
-        reply = _request(url, BODY_LIMIT, rules.delay)
+        try:
+            rules = _rules(p.hostname)
+            path_query = p.path + ("?" + p.query if p.query else "")
+            if not rules.permits(path_query) or not rules.permits(unquote(path_query)):
+                raise AccessError("Accès refusé par robots.txt.", "blocked")
+            reply = _request(url, BODY_LIMIT, rules.delay)
+        except ReadDeferred as exc:
+            exc.request_started = len(visited) > 1
+            raise
         if reply.status in _REDIRECTS:
             location = reply.headers.get("Location")
             if not location:

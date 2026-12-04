@@ -438,6 +438,13 @@ select {
 input::placeholder {
   color: #738579;
 }
+#filter-text {
+  padding-left: 35px;
+  background-image: url('/radar.svg');
+  background-position: left 9px center;
+  background-repeat: no-repeat;
+  background-size: 19px;
+}
 .result-count {
   padding: 0 20px 11px;
   font-size: 12px;
@@ -697,12 +704,37 @@ fieldset legend {
 .commune-coverage p { margin: .45rem 0; }
 .coverage-find { display: grid; gap: .3rem; max-width: 22rem; margin: .8rem 0; }
 .coverage-scroll { max-height: 20rem; overflow: auto; border: 1px solid var(--line); border-radius: .4rem; }
-.coverage-scroll table { min-width: 35rem; font-size: .85rem; }
+.coverage-scroll table { min-width: 44rem; font-size: .85rem; }
 .coverage-scroll thead th { position: sticky; top: 0; }
 .coverage-scroll tbody th { background: var(--card); text-transform: none; letter-spacing: normal; font-size: inherit; }
 .coverage-scroll td small { display: block; color: var(--soft); margin-top: .18rem; overflow-wrap: anywhere; }
 .coverage-scroll td:nth-child(n+3) { font-variant-numeric: tabular-nums; }
 .coverage-scroll tr[hidden] { display: none; }
+.run-source-errors {
+  display: flex;
+  align-items: baseline;
+  gap: .75rem;
+  padding: .65rem .8rem;
+  border: 1px solid var(--line);
+  border-radius: .45rem;
+  font-size: .88rem;
+}
+.run-source-errors > strong { flex-shrink: 0; }
+.coverage-detail { margin-top: .2rem; font-size: .82rem; }
+.history-list .coverage-detail > summary {
+  display: list-item;
+  list-style: disclosure-closed inside;
+  color: var(--green);
+  font-weight: 600;
+}
+.history-list .coverage-detail[open] > summary { list-style-type: disclosure-open; }
+.history-list .coverage-detail > summary::-webkit-details-marker { display: inline; }
+.history-list .coverage-errors .coverage-detail > summary,
+.history-list .run-source-errors .coverage-detail > summary { color: #854b21; }
+.coverage-detail p, .site-error-list { overflow-wrap: anywhere; line-height: 1.45; }
+.site-error-list { padding-left: 1.15rem; margin: .4rem 0 0; }
+.site-error-list li + li { margin-top: .4rem; }
+.site-error-list small { display: block; font-size: inherit; color: var(--soft); }
 .stage-list {
   list-style: none;
   margin: 12px 0 2px;

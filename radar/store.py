@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from . import __version__, preferences
 from . import localities
+from .historical_errors import annotate_historical_errors
 from .sources import CUSTOM_ZONE, REGIONAL_GROUPS, city_name, fold, regional_group, town_code, town_label
 
 
@@ -277,6 +278,7 @@ class Store:
         item = json.loads(payload)
         item.pop('checkedUrls', None)
         item.pop('retiredUrls', None)
+        annotate_historical_errors(item)
         return item
 
     def runs(self, limit=50):

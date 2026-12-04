@@ -367,6 +367,8 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                                on_catalogue=coverage.record, allowed_cities=settings.get("communes", []))
         return discover_fn(zone, cities, progress)
     gathered = {}
+    incomplete_cities = set()
+    blocked_urls, uncertain_urls, uninspected_urls = set(), set(), set()
     with ThreadPoolExecutor(max_workers=min(3, len(zones))) as workers:
         futures = {workers.submit(find, zone, cities): zone for zone, cities in zones.items()}
         for future in as_completed(futures):
@@ -375,7 +377,16 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                 rows, warnings = future.result()
                 gathered[zone] = rows
             except Exception as exc:
+                stats["siteErrorsPartial"] = True
+                incomplete_cities.update(zones[zone])
                 warnings = [f"Recherche impossible ({type(exc).__name__})."]
+            report = zone_diagnostics[zone]
+            for url, problem in report.get("detailErrors", {}).items():
+                coverage.detail_error(url, selected_city(problem.get("city"), allowed), problem["reason"])
+                if problem["outcome"] == "blocked":
+                    blocked_urls.add(normalize_url(url))
+            uncertain_urls.update(normalize_url(url) for url in report.get("detailUncertain", ()))
+            uninspected_urls.update(normalize_url(url) for url in report.get("uninspectedDetails", ()))
             for message in warnings:
                 warn(f"{zone} · {message}")
             emit("Recherche " + zone, "warning" if warnings else "completed",
@@ -407,6 +418,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
         if needs_inspection(candidate):
             if quota_used[zone] >= REGION_LIMIT:
                 stats["truncated"] += 1
+                uninspected_urls.add(normalize_url(candidate["url"]))
                 continue
             quota_used[zone] += 1
         chosen = dict(candidate)
@@ -456,7 +468,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                 raise ValueError("Format de réponse inconnu")
             return dict(result, url=result.get("url") or url)
         except Exception as exc:
-            return {"outcome": "unverified", "reason": f"Lecture impossible ({type(exc).__name__})."}
+            return {"outcome": "unverified", "siteError": True, "reason": f"Lecture impossible ({type(exc).__name__})."}
     def inspect(target):
         if (id(target) in current_discovery and target.get("_inspectedByDiscovery") is True
                 and target.get("outcome") == "active"):
@@ -475,6 +487,9 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
                 continue
             seen_keys.add(key)
             outcome = inspect_one(url)
+            if outcome.get("readDeferred"):
+                errors.append((url, outcome))
+                continue
             attempted.append(url)
             if outcome["outcome"] == "active":
                 return outcome, attempted, errors
@@ -494,14 +509,24 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
         # L'ordre stable garantit des identifiants reproductibles même par syndication.
         for candidate, (source, attempted, errors) in zip(targets, workers.map(inspect, targets)):
             stats["checkedUrls"].extend(attempted)
-            if source is None:
-                continue  # Every URL attached to this listing is still in its retry delay.
             for failed_url, failed in errors:
+                if failed.get("readDeferred"):
+                    uninspected_urls.add(normalize_url(failed_url))
+                    continue
                 if failed["outcome"] == "unavailable":
                     retired_urls.add(failed_url)
                     continue
-                stats[failed["outcome"]] += 1
-                warn(f"{failed_url} · {failed.get('reason') or failed['outcome']}")
+                reason = failed.get("reason") or failed["outcome"]
+                if failed["outcome"] == "blocked":
+                    if failed.get("siteError", True):
+                        blocked_urls.add(normalize_url(failed_url))
+                else:
+                    uncertain_urls.add(normalize_url(failed_url))
+                if failed.get("siteError", failed["outcome"] == "blocked"):
+                    coverage.detail_error(failed_url, selected_city(failed.get("city"), allowed), reason)
+                warn(f"{failed_url} · {reason}")
+            if source is None:
+                continue  # All aliases were deferred. Preserve the last observation.
             old = lookup(index, candidate, source)
             outcome = source["outcome"]
             if outcome == "unavailable":
@@ -511,7 +536,7 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
             elif outcome == "active":
                 city = source.get("city") or (candidate.get("city") if id(candidate) in current_discovery else None)
                 if not city:
-                    stats["unverified"] += 1
+                    uncertain_urls.add(normalize_url(candidate["url"]))
                     warn(f"{candidate['url']} · Commune non établie lors de la lecture.")
                     continue
                 if not selected_city(city, allowed):
@@ -554,12 +579,20 @@ def run(settings, known, discover_fn, inspect_fn, emit, save):
     stats["unavailable"] = len(retired - verified)
     stats["retiredUrls"] = sorted(retired_urls)
     stats["coverage"] = coverage.snapshot()
+    for row in stats["coverage"]:
+        if row["city"] in incomplete_cities:
+            row["siteErrorsPartial"] = True
+    stats["siteErrors"] = coverage.site_errors()
+    stats["blocked"] = len(blocked_urls)
+    stats["unverified"] = len(uncertain_urls)
     catalogue_states = [info["state"] for report in zone_diagnostics.values()
                         for info in report.get("catalogues", {}).values()]
     only_empty = (bool(catalogue_states) and all(state == "empty" for state in catalogue_states)
                   and all(row["cataloguesRead"] for row in stats["coverage"]))
     discovered_urls = (url for report in zone_diagnostics.values() for url in report.get("attemptedDetails", ()))
     stats["checkedUrls"] = list(dict.fromkeys([*discovered_urls, *stats["checkedUrls"]]))
+    uninspected_urls.difference_update(normalize_url(url) for url in stats["checkedUrls"])
+    stats["detailsNotInspected"] = len(uninspected_urls)
     if not targets and dns_domains:
         emit("Vérification des fiches", "warning", "La collecte n’a fourni aucun lien à vérifier après les erreurs DNS.")
     else:

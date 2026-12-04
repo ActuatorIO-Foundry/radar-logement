@@ -10,7 +10,7 @@ from html.parser import HTMLParser
 from itertools import zip_longest
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
-from .public_http import AccessError, read_page, safe_url
+from .public_http import AccessError, ReadDeferred, read_page, safe_url
 from . import localities, preferences
 from .coverage import direct_catalogue_owners
 from .sources import LOCALITIES, catalogues, city_match, city_name, fold, is_detail, publisher, selected_city, town_catalogues, town_label, town_name
@@ -377,13 +377,15 @@ def parse_listing(url, html, *, communes=()):
     row["title"] = title[:350]
     # Inspect the primary heading/description; do not infer availability from a challenge or catalogue.
     if _CHALLENGE.search(fold(title + " " + body[:380])):
-        return dict(row, outcome="blocked", reason="Page de contrôle d’accès.")
+        return dict(row, outcome="blocked", siteError=True, reason="Page de contrôle d’accès.")
     availability_text = fold(title + " " + description + " " + body[:1700])
     if (re.search(r"\bdeja louee?\b$", fold(title)) or _GONE.search(availability_text)
             or re.search(r"\bannonce (?:actuellement )?en pause\b", availability_text)):
         return dict(row, outcome="unavailable", reason="Le site signale que cette annonce est indisponible.")
     if not is_detail(url):
         return dict(row, reason="La destination n’est pas une fiche individuelle reconnue.")
+    if not (body or description or item):
+        return dict(row, siteError=True, reason="Le contenu de la fiche est illisible ou vide.")
     address = item.get("address")
     city = _locality(address)
     chosen = {fold(c): c for c in communes}
@@ -447,25 +449,32 @@ def inspect_listing(url: str, *, communes=()) -> dict:
     row = base(url)
     try:
         clean_url = safe_url(url)
-        if not is_detail(clean_url):
-            return dict(row, reason="Source ou chemin de fiche hors périmètre.")
+    except AccessError as exc:
+        return dict(row, outcome=exc.outcome, siteError=False, reason=str(exc))
+    except ValueError:
+        return dict(row, siteError=False, reason="Adresse de fiche invalide.")
+    if not is_detail(clean_url):
+        return dict(row, reason="Source ou chemin de fiche hors périmètre.")
+    try:
         reply = read_page(clean_url)
         if is_detail(reply.url) and (publisher(reply.url) != publisher(clean_url) or
                                      urlsplit(reply.url).path.rstrip("/") != urlsplit(clean_url).path.rstrip("/")):
-            return dict(row, reason="Redirection vers une fiche différente ; identité à vérifier.")
+            return dict(row, siteError=True, reason="Redirection vers une fiche différente ; identité à vérifier.")
         if not is_detail(reply.url):
-            return dict(row, reason="Redirection vers le catalogue ou l’accueil.")
+            return dict(row, siteError=True, reason="Redirection vers le catalogue ou l’accueil.")
         return parse_listing(reply.url, reply.body, communes=communes)
+    except ReadDeferred as exc:
+        return dict(row, outcome=exc.outcome, readDeferred=True, siteError=False, reason=str(exc))
     except AccessError as exc:
         if exc.outcome == "unavailable" and exc.url:
             target = urlsplit(exc.url)
             original = urlsplit(url)
             if publisher(exc.url) != publisher(url) or target.path.rstrip("/") != original.path.rstrip("/"):
-                return dict(row, reason=f"HTTP {exc.status} après redirection vers une autre page ; retrait de la fiche non confirmé.")
+                return dict(row, siteError=True, reason=f"HTTP {exc.status} après redirection vers une autre page ; retrait de la fiche non confirmé.")
             return dict(row, outcome="unavailable", reason=f"Fiche retirée par l’éditeur (HTTP {exc.status}).")
-        return dict(row, outcome=exc.outcome, reason=str(exc))
+        return dict(row, outcome=exc.outcome, siteError=exc.outcome != "unavailable", reason=str(exc))
     except (ValueError, UnicodeError, RecursionError) as exc:
-        return dict(row, reason=f"Page illisible ({type(exc).__name__}).")
+        return dict(row, siteError=True, reason=f"Page illisible ({type(exc).__name__}).")
 
 
 def catalogue_links(url, page):
@@ -594,6 +603,9 @@ def scan_catalogue(start, cities, chosen, queued, deferred_urls, quiet, deadline
             if not following or following == page_url or len(candidates) >= MAX_PER_CATALOGUE or time.monotonic() > deadline:
                 break
             page_url = following
+    except ReadDeferred as exc:
+        return candidates, dict(info, state="deferred", reason=str(exc), readDeferred=True,
+                                attemptedBeforeDeferral=exc.request_started or info["pagesRead"] > 0), warnings
     except (AccessError, ValueError, RecursionError) as exc:
         state, reason = "failed", str(exc)
         if isinstance(exc, AccessError):
@@ -613,7 +625,7 @@ def scan_catalogue(start, cities, chosen, queued, deferred_urls, quiet, deadline
                     or "réseau" in reason or "Résolution DNS" in reason):
                 quiet.add(host)
         warnings.append(f"{page_url} : {reason}")
-        return candidates, dict(info, state=state, reason=reason), warnings
+        return candidates, dict(info, state=state, reason=reason, errorUrl=page_url), warnings
     if info.get("localEmpty"):
         state, reason = "empty", "L’éditeur annonce zéro résultat pour cette commune. Les suggestions de communes voisines sont comptées séparément."
     elif candidates:
@@ -632,6 +644,8 @@ def scan_catalogue(start, cities, chosen, queued, deferred_urls, quiet, deadline
         state, reason = "unreadable", "Page sans contenu locatif lisible ; inventaire inconnu."
     if state in ("no_links", "unreadable"):
         warnings.append(f"{start} : {reason}")
+    if state == "unreadable":
+        info["errorUrl"] = page_url
     return candidates, dict(info, state=state, reason=reason), warnings
 
 
@@ -680,6 +694,10 @@ def discover(zone: str, cities: list[str], log: callable, *, property_type="any"
              recent_checks=(), diagnostics=None, deferred_urls=(), on_catalogue=None,
              allowed_cities=None) -> tuple[list[dict], list[str]]:
     """Network discovery only. No account, payment, notification or schedule is involved."""
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics.update(catalogues={}, retiredListings={}, retiredCatalogues=[], attemptedDetails=[],
+                       detailErrors={}, detailUncertain=[], uninspectedDetails=[])
     if not cities:
         return [], ["Aucune commune sélectionnée dans cette zone."]
     allowed = cities if allowed_cities is None else allowed_cities
@@ -687,9 +705,6 @@ def discover(zone: str, cities: list[str], log: callable, *, property_type="any"
     starts = catalogues(zone, cities, property_type=property_type)
     if not starts:
         return [], ["Zone de recherche non reconnue."]
-    if diagnostics is None:
-        diagnostics = {}
-    diagnostics.update(catalogues={}, retiredListings={}, retiredCatalogues=[], attemptedDetails=[])
     if on_catalogue is None:
         on_catalogue = lambda url, state: None
     deferred_urls = set(deferred_urls)
@@ -779,32 +794,47 @@ def discover(zone: str, cities: list[str], log: callable, *, property_type="any"
     detail_limit = max(MAX_OFFERS, len(first_urls) + MIN_EXTRA_OFFERS)
     detail_deadline = time.monotonic() + ZONE_SECONDS
     outcomes = Counter()
+    waiting = 0
     for url in dict.fromkeys(first + supplementary):
         if url not in first_urls and (time.monotonic() >= detail_deadline or len(attempted) >= detail_limit):
             break
+        row = inspect_listing(url, communes=allowed)
+        if row.get("readDeferred"):
+            waiting += 1
+            continue
         attempted.add(url)
         diagnostics["attemptedDetails"].append(url)
-        row = inspect_listing(url, communes=allowed)
         outcomes[row["outcome"]] += 1
         if row["outcome"] == "unavailable":
             diagnostics["retiredListings"][url] = row["reason"]
             continue
         if row["outcome"] != "active":
             warnings.append(f"{url} : {row['reason']}")
+            if row["outcome"] == "unverified":
+                diagnostics["detailUncertain"].append(url)
+            if row.get("siteError", row["outcome"] == "blocked"):
+                diagnostics["detailErrors"][url] = dict(outcome=row["outcome"], reason=row["reason"],
+                                                       city=selected_city(row.get("city"), chosen))
             continue
         if row["city"] is None:
+            diagnostics["detailUncertain"].append(url)
             warnings.append(f"{url} : commune non vérifiée, fiche omise.")
             continue
         selected = selected_city(row["city"], chosen)
         if not selected and city_match(row["city"], chosen) is None:
+            diagnostics["detailUncertain"].append(url)
             warnings.append(f"{url} : commune homonyme sans code postal probant, fiche omise.")
         if selected and row["url"] not in seen:
             seen.add(row["url"])
             row["city"] = chosen.get(fold(row["city"]), row["city"])
             row["_inspectedByDiscovery"] = True
             results.append(row)
-    if queued.difference(attempted):
-        warnings.append(f"Inspection bornée : {len(queued - attempted)} lien(s) supplémentaire(s) repéré(s) sans inspection.")
+    diagnostics["uninspectedDetails"] = sorted(queued - attempted)
+    if waiting:
+        warnings.append(f"Lecture différée pour {waiting} fiche(s) en raison du délai entre deux requêtes.")
+    remaining = len(diagnostics["uninspectedDetails"]) - waiting
+    if remaining:
+        warnings.append(f"Inspection bornée : {remaining} lien(s) supplémentaire(s) repéré(s) sans inspection.")
     diagnostics["detailOutcomes"] = dict(outcomes)
     log(f"{len(attempted)} fiche(s) consultée(s), {len(results)} localisée(s) dans la zone ; états {dict(outcomes)}.")
     return results, list(dict.fromkeys(warnings))

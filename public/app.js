@@ -189,6 +189,7 @@ const ui = {
   message: '',
   settingsDraft: null,
   openHistory: new Set(),
+  openDiagnostics: new Set(),
   coverageQueries: new Map(),
   localRun: null,
   pollTimer: null,
@@ -400,6 +401,7 @@ async function clearSearch() {
     clearTimeout(ui.pollTimer);
     ui.localRun = null;
     ui.openHistory.clear();
+    ui.openDiagnostics.clear();
     ui.coverageQueries.clear();
     ui.lastOpened = null;
     filters.live = defaultFilters();
@@ -500,6 +502,7 @@ function metric(label, value) {
 }
 function runTile() {
   const run = activeRun() || latestRuns()[0];
+  const errorCount = run ? siteErrorCount(runErrorReport(run)) : null;
   let title = 'Aucune recherche lancée',
     description = 'La première recherche alimentera les annonces suivies.';
   if (run) {
@@ -526,7 +529,9 @@ function runTile() {
     '</p>' + (run ? '<p class="run-coverage">' +
       (numeric(run.stats?.verified) ? safe(run.stats.verified) +
         (run.stats.verified === 1 ? ' fiche publiée vérifiée' : ' fiches publiées vérifiées') + ' dans cette recherche. ' : '') +
-      safe(coverageSummary(run)) + '</p>' : '') + '</div><a class="ghost" href="#journal">Journal ' +
+      safe(coverageSummary(run)) +
+      (errorCount ? ' ' + safe(errorCount) + ' en erreur.' : '') +
+      '</p>' : '') + '</div><a class="ghost" href="#journal">Journal ' +
     icon('arrow') +
     '</a></section>'
   );
@@ -956,6 +961,7 @@ function baseline() {
 }
 function textStage(name) {
   const words = {
+    'Vérification des fiches': 'Contrôle final des fiches',
     discovery: 'Découverte',
     discover: 'Découverte',
     fetch: 'Lecture des sources',
@@ -1006,6 +1012,60 @@ const coverageLabels = {
   verified: 'Fiche vérifiée', read: 'Catalogue lu', pending: 'Lecture en cours',
   failed: 'Échec de lecture', unattempted: 'Sans tentative',
 };
+function diagnosticDetails(key, title, contents) {
+  return '<details class="coverage-detail" data-diagnostic="' + safe(key) + '" ' +
+    (ui.openDiagnostics.has(key) ? 'open' : '') + '><summary id="diag-' + safe(encodeURIComponent(key)) + '">' + safe(title) +
+    '</summary>' + contents + '</details>';
+}
+function siteErrorCount(report) {
+  if (!Array.isArray(report?.siteErrors)) return null;
+  const count = report.siteErrors.length;
+  if (report.siteErrorsPartial && count === 0) return null;
+  if (count === 0) return 'Aucun site';
+  return (report.siteErrorsPartial ? 'Au moins ' : '') + count + (count > 1 ? ' sites' : ' site');
+}
+function runErrorReport(run) {
+  const stats = run.stats || {};
+  return Array.isArray(run.siteErrors) && (activeStatus(run.status) || !Array.isArray(stats.siteErrors)) ? run : stats;
+}
+function unreadLinks(run) {
+  const stats = run.stats || {}, count = stats.detailsNotInspected;
+  if (Number.isInteger(count)) {
+    if (count <= 0) return '';
+    return '<p class="hint">' + count +
+      (count === 1 ? ' lien de fiche repéré est resté sans lecture.' : ' liens de fiches repérés sont restés sans lecture.') +
+      ' La disponibilité reste inconnue pour ces liens.</p>';
+  }
+  const zones = Object.entries(stats.detailsNotInspectedByZone || {}).filter(([, n]) => Number.isInteger(n) && n > 0);
+  if (!zones.length) return '';
+  const total = zones.reduce((sum, [, n]) => sum + n, 0);
+  const label = total + (total === 1 ? ' lien signalé' : ' liens signalés') +
+    ' sans inspection en cumulant les secteurs (doublons possibles)';
+  return diagnosticDetails(run.id + '/liens', label, '<ul class="site-error-list">' +
+    zones.map(([zone, n]) => '<li>' + safe(zone) + ' · ' + n + (n === 1 ? ' lien' : ' liens') + '</li>').join('') +
+    '</ul><p class="hint">Les secteurs affichés ont atteint leur limite de lecture. Un lien a pu être contrôlé ailleurs ou lors du contrôle final.</p>');
+}
+function siteErrorCell(report, key, running = false) {
+  const label = siteErrorCount(report);
+  if (label === null) return '<span class="hint">' + (running ? 'Bilan en attente' : 'Non consigné') + '</span>';
+  if (!report.siteErrors.length) return '<span class="coverage-no-error">0</span>';
+  const detail = '<ul class="site-error-list">' + report.siteErrors.map(entry =>
+    '<li><strong>' + safe(entry.site) + '</strong>' +
+    list(entry.reasons).map(reason => '<small>' + safe(reason) + '</small>').join('') + '</li>'
+  ).join('') + '</ul>';
+  return diagnosticDetails(key, label, detail);
+}
+function catalogueResult(row, key) {
+  const counts = [
+    [row.cataloguesEmpty, 'catalogue indique zéro résultat', 'catalogues indiquent zéro résultat'],
+    [row.cataloguesUnknown, 'catalogue sans lien identifiable', 'catalogues sans lien identifiable'],
+    [row.cataloguesSkipped, 'catalogue non tenté', 'catalogues non tentés'],
+  ].filter(([n]) => Number.isInteger(n) && n > 0);
+  const summary = counts.map(([n, one, several]) => n + ' ' + (n === 1 ? one : several)).join(' · ');
+  const details = row.detail ? diagnosticDetails(key, 'Détail des catalogues', '<p>' + safe(row.detail) + '</p>') : '';
+  return safe(coverageLabels[row.status] || 'Suivi non renseigné') +
+    (summary ? '<small>' + safe(summary) + '</small>' : '') + details;
+}
 function coverageTable(run) {
   const rows = coverageRows(run);
   if (!rows) return '';
@@ -1018,19 +1078,19 @@ function coverageTable(run) {
   const lines = [...cities].sort((a,b) => a.localeCompare(b, 'fr')).map(city => {
     const row = lookup.get(city) || {};
     return '<tr data-city="' + safe(city) + '"' + (normalize(city).includes(needle) ? '' : ' hidden') + '>' +
-      '<th scope="row">' + safe(city) + '</th><td>' + safe(coverageLabels[row.status] || 'Suivi non renseigné') +
-      (row.detail ? '<small>' + safe(row.detail) + '</small>' : '') + '</td>' +
+      '<th scope="row">' + safe(city) + '</th><td>' + catalogueResult(row, run.id + '/catalogues/' + city) + '</td>' +
       [row.cataloguesPlanned, row.cataloguesAttempted, row.cataloguesRead, row.verified]
-        .map(n => '<td>' + number(n) + '</td>').join('') + '</tr>';
+        .map(n => '<td>' + number(n) + '</td>').join('') +
+      '<td class="coverage-errors">' + siteErrorCell(row, run.id + '/errors/' + city, activeStatus(run.status)) + '</td></tr>';
   }).join('');
   const visible = cities.filter(city => normalize(city).includes(needle)).length;
   return '<label class="coverage-find">Chercher une commune<input type="search" id="coverage-' + safe(run.id) +
     '" data-coverage-query="' + safe(run.id) + '" value="' + safe(query) + '"></label>' +
-    '<p class="hint">Les catalogues sont comptés pour la commune qu’ils ciblent. Une fiche est comptée dans la commune du logement, y compris si elle vient d’une agence couvrant plusieurs villes.</p>' +
+    '<p class="hint">Les catalogues sont comptés pour la commune ciblée et les fiches pour celle du logement. Un même site peut avoir des pages lues et des pages en erreur.</p>' +
     '<p class="hint coverage-counter" role="status">' + visible + ' / ' + cities.length + ' communes affichées</p>' +
     '<div class="coverage-scroll" role="region" aria-label="Résultats par commune" tabindex="0"><table>' +
     '<thead><tr><th scope="col">Commune</th><th scope="col">Résultat</th><th scope="col">Catalogues prévus</th>' +
-    '<th scope="col">Tentés</th><th scope="col">Lus</th><th scope="col">Fiches vérifiées</th></tr></thead><tbody>' +
+    '<th scope="col">Tentés</th><th scope="col">Lus</th><th scope="col">Fiches vérifiées</th><th scope="col">Sites en erreur</th></tr></thead><tbody>' +
     lines + '</tbody></table></div>';
 }
 function journal() {
@@ -1056,6 +1116,9 @@ function journal() {
               ),
             ],
             error = descriptive(run.error);
+          const report = runErrorReport(run);
+          const errors = siteErrorCount(report);
+          if (errors !== null) figures.push(errors.toLocaleLowerCase('fr') + ' en erreur');
           return (
             '<li><details data-run="' +
             safe(run.id) +
@@ -1073,6 +1136,9 @@ function journal() {
             (run.finishedAt
               ? '<p class="hint">Clôture le ' + safe(formatDate(run.finishedAt, true)) + '.</p>'
               : '') +
+            '<div class="run-source-errors"><strong>Sites en erreur</strong>' +
+            siteErrorCell(report, run.id + '/sources', activeStatus(run.status)) + '</div>' +
+            unreadLinks(run) +
             '<section class="commune-coverage"><h3>Vérification par commune</h3><p>' + safe(coverageSummary(run)) +
             '</p><div data-coverage-body>' + (ui.openHistory.has(String(run.id)) ? coverageTable(run) : '') + '</div></section>' +
             (stages.length
@@ -1087,6 +1153,10 @@ function journal() {
                       '</div>' +
                       (descriptive(stage.detail)
                         ? '<span>' + safe(descriptive(stage.detail)) + '</span>'
+                        : '') +
+                      (report.siteErrorsPartial && stage.name === 'Vérification des fiches' &&
+                       /accès bloqué/.test(descriptive(stage.detail))
+                        ? '<span>Dans ce journal, le compteur d’accès bloqués porte uniquement sur le contrôle final des fiches.</span>'
                         : '') +
                       '</li>',
                   )
@@ -1679,6 +1749,10 @@ document.addEventListener(
   'toggle',
   (event) => {
     const t = event.target;
+    if (t.matches?.('details[data-diagnostic]') && t.isConnected) {
+      if (t.open) ui.openDiagnostics.add(t.dataset.diagnostic);
+      else ui.openDiagnostics.delete(t.dataset.diagnostic);
+    }
     if (t.matches?.('details[data-run]') && t.isConnected) {
       if (t.open) {
         ui.openHistory.add(t.dataset.run);

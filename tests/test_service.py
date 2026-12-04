@@ -237,6 +237,12 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.request('GET', '/api/metrics', headers={'Host': 'untrusted.test'})[0], 403)
         self.assertEqual(self.request('POST', '/api/runs', {}, {'Origin': 'http://example.test'})[0], 403)
         self.app.token = 'a' * 33
+        self.assertIn(b'href="/radar.svg"', self.request('GET', '/')[2])
+        for path in ('/radar.svg', '/favicon.ico'):
+            status, headers, content = self.request('GET', path)
+            self.assertEqual(status, 200)
+            self.assertTrue(headers.get_content_type().startswith('image/'))
+            self.assertTrue(content)
         self.assertEqual(self.request('GET', '/health')[0], 200)
         self.assertEqual(self.request('GET', '/api/metrics')[0], 401)
         self.assertEqual(self.request('GET', '/api/metrics', headers={'Authorization': 'Bearer ' + self.app.token})[0], 200)

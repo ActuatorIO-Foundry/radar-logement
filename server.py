@@ -32,7 +32,7 @@ from radar.store import AlreadyRunning, Store, encode, now
 ROOT = Path(__file__).resolve().parent
 MAC_LAUNCHER_URL = '/api/recovery/macos.zip'
 LOG = logging.getLogger('logement-radar')
-LOGIN = '<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Accès au Radar logement</title><link rel="stylesheet" href="/login.css"><main><h1>Radar logement</h1><p>Saisis le jeton configuré sur le service pour ouvrir ton espace de recherche.</p><form method="post" action="/session"><label>Jeton d’accès <input type="password" name="token" required autofocus autocomplete="current-password"></label><button>Ouvrir le radar</button></form></main></html>'
+LOGIN = '<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Accès au Radar logement</title><link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48"><link rel="icon" href="/radar.svg" type="image/svg+xml" sizes="any"><link rel="stylesheet" href="/login.css"><main><h1>Radar logement</h1><p>Saisis le jeton configuré sur le service pour ouvrir ton espace de recherche.</p><form method="post" action="/session"><label>Jeton d’accès <input type="password" name="token" required autofocus autocomplete="current-password"></label><button>Ouvrir le radar</button></form></main></html>'
 LOGIN_STYLE = 'body{font:17px/1.5 system-ui;color:#192f30;background:#f8f6f0}main{max-width:28rem;margin:14vh auto;padding:2rem}input,button{box-sizing:border-box;display:block;font:inherit;width:100%;margin:1rem 0;padding:.65rem}button{background:#154c44;color:white;border:0;border-radius:6px;cursor:pointer}'
 
 def recovery_options(app):
@@ -175,7 +175,8 @@ class Radar:
             try:
                 self.store.update_run(rid, lambda r: r.update(status='running'))
                 settings = dict(item['settings'], _recentChecks=self.store.recent_checks(), _deferredUrls=self.store.deferred_urls())
-                settings['_saveCoverage'] = lambda rows: self.store.update_run(rid, lambda r: r.update(coverage=rows))
+                settings['_saveCoverage'] = lambda rows, errors: self.store.update_run(
+                    rid, lambda r: r.update(coverage=rows, siteErrors=errors, siteErrorsPartial=True))
                 stats = self.pipeline(settings, self.store.listings(), self.discover, self.inspect, lambda name, status, detail: self.store.event(rid, name, status, detail), self.store.save_listing)
                 status = stats.get('status') or ('partial' if stats.get('failures') else 'completed')
                 if status not in ('completed', 'partial', 'failed'):
@@ -187,6 +188,9 @@ class Radar:
                                   finishedAt=now(), error=stats.get('error'))
                     if 'coverage' in stats:
                         record.pop('coverage', None)
+                    if 'siteErrors' in stats:
+                        record.pop('siteErrors', None)
+                        record.pop('siteErrorsPartial', None)
                 self.store.update_run(rid, finish)
             except Exception:
                 LOG.exception('Échec de la recherche %s', rid)
@@ -274,7 +278,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get('X-Forwarded-Proto') == 'https':
                 cookie += '; Secure'
             return self.reply(303, extra={'Location': '/', 'Set-Cookie': cookie})
-        if not app.authenticated(self.headers):
+        public_icon = read and path in ('/radar.svg', '/favicon.ico')
+        if not public_icon and not app.authenticated(self.headers):
             if path == '/' and read:
                 return self.reply(200, LOGIN, 'text/html; charset=utf-8')
             return self.reply(401, {'error': 'Jeton requis. Ouvre la page d’accueil pour te connecter.'})

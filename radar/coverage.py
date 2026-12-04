@@ -6,6 +6,13 @@ from urllib.parse import urlsplit
 from . import sources
 
 
+CATALOGUE_ERROR_STATES = {"blocked", "failed", "gone", "not_found", "unreadable"}
+
+
+def error_report(by_site):
+    return [{"site": site, "reasons": sorted(by_site[site])} for site in sorted(by_site, key=str.casefold)]
+
+
 def direct_catalogue_owners(cities, *, property_type="any"):
     owners = {}
     for city in cities:
@@ -27,19 +34,30 @@ class TownCoverage:
         self.catalogues = {city: {} for city in cities}
         self.verified_ids = set()
         self.verified_counts = dict.fromkeys(cities, 0)
+        self.errors = {}
+        self.town_errors = {}
         self.lock = threading.Lock()
         self.checkpoint = checkpoint
         self.last_save = None
 
     def record(self, url, info):
         city = self.owners.get(url)
-        if not city:
-            return
+        state = info["state"]
         with self.lock:
+            if state in CATALOGUE_ERROR_STATES:
+                self._error(info.get("errorUrl") or url, city, "Catalogue", info.get("reason") or "Lecture impossible.")
+            if not city:
+                if state in CATALOGUE_ERROR_STATES:
+                    self._checkpoint()
+                return
             entry = self.catalogues[city].setdefault(url, {})
-            state = info["state"]
             if state == "attempted":
                 entry["attempted"] = True
+            elif info.get("readDeferred") and not info.get("pagesRead") and not info.get("attemptedBeforeDeferral"):
+                entry["attempted"] = bool(entry.get("confirmedAttempt"))
+            elif (info.get("pagesRead") or info.get("attemptedBeforeDeferral")
+                  or (entry.get("attempted") and state not in {"planned", "skipped", "deferred"})):
+                entry["confirmedAttempt"] = True
             if info.get("pagesRead", 0) > 0 and state != "unreadable":
                 entry["read"] = True
             if state != "planned" or not entry:
@@ -47,6 +65,25 @@ class TownCoverage:
             if info.get("reason"):
                 entry["reason"] = info["reason"]
             self._checkpoint()
+
+    def _error(self, url, city, kind, reason):
+        source = sources.publisher(url)
+        site = source.name if source else urlsplit(url).hostname
+        if not site:
+            return
+        issue = f"{kind} · {reason}"
+        self.errors.setdefault(site, set()).add(issue)
+        if city in self.catalogues:
+            self.town_errors.setdefault(city, {}).setdefault(site, set()).add(issue)
+
+    def detail_error(self, url, city, reason):
+        with self.lock:
+            self._error(url, city, "Fiche", reason)
+            self._checkpoint()
+
+    def site_errors(self):
+        with self.lock:
+            return error_report(self.errors)
 
     def verify(self, city, listing_id):
         with self.lock:
@@ -60,7 +97,7 @@ class TownCoverage:
         if self.checkpoint:
             clock = time.monotonic()
             if self.last_save is None or clock - self.last_save >= 3:
-                self.checkpoint(self._rows(in_progress=True))
+                self.checkpoint(self._rows(in_progress=True), error_report(self.errors))
                 self.last_save = clock
 
     def snapshot(self):
@@ -87,5 +124,11 @@ class TownCoverage:
                     if label not in details:
                         details.append(label)
             rows.append(dict(city=city, status=status, cataloguesPlanned=len(pages), cataloguesAttempted=attempted,
-                             cataloguesRead=read, verified=verified, detail=" ".join(details)))
+                             cataloguesRead=read, verified=verified, detail=" ".join(details),
+                             cataloguesEmpty=sum(e.get("state") == "empty" for e in pages.values()),
+                             cataloguesUnknown=sum(e.get("state") == "no_links" for e in pages.values()),
+                             cataloguesSkipped=sum(not e.get("attempted") and
+                                                   (not in_progress or e.get("state") in {"skipped", "deferred"})
+                                                   for e in pages.values()),
+                             siteErrors=error_report(self.town_errors.get(city, {}))))
         return rows
