@@ -36,12 +36,14 @@
       '<div class="geo-search"><input type="search" id="commune-query" role="combobox" aria-autocomplete="list" aria-expanded="false" ' +
       'aria-controls="commune-results" aria-describedby="geo-hint" autocomplete="off" placeholder="Nom, code postal ou département">' +
       '<ul role="listbox" aria-label="Communes proposées" id="commune-results" hidden></ul></div>' +
-      '<p class="hint" id="geo-hint">Recherchez par nom, code postal ou code INSEE, puis choisissez le rayon autour de la commune.</p>' +
+      '<p class="hint" id="geo-hint">Choisissez une commune pour l’ajouter ou régler son rayon. Pour remplacer tout le périmètre, utilisez « Garder uniquement ».</p>' +
       '<details class="geo-group"><summary>Ajouter plusieurs communes par secteur</summary>' +
       '<label class="form-field"><span>Secteur</span><select data-group-select></select></label>' +
       '<div data-group-choices></div></details>' +
       '<p class="geo-status" data-geo-status role="status" aria-live="polite"></p>' +
-      '<div id="geo-centers" data-geo-selection></div><div data-geo-toggle></div><div data-geo-area></div><div data-geo-map></div><div data-geo-preview></div>' +
+      '<div id="geo-centers" data-geo-selection></div><div data-geo-toggle></div><div data-geo-area></div>' +
+      '<button type="submit" class="secondary" data-save-profile>Enregistrer ces réglages</button>' +
+      '<div data-geo-map></div><div data-geo-preview></div>' +
       '<p class="hint geo-attribution">Référentiel 2026 · <a href="/communes-sources.html" target="_blank" rel="noopener noreferrer">Sources géographiques</a></p>';
     const input = host.querySelector('#commune-query');
     const results = host.querySelector('#commune-results');
@@ -107,17 +109,19 @@
         map.replaceChildren();
       }
       if (!area) { editor.innerHTML = ''; return; }
+      const keepOnly = model.areas.length > 1 || area.radiusKm
+        ? '<button type="button" class="secondary" data-only-center>Garder uniquement ' + safe(area.name) + '</button>' : '';
       if (!area.code) {
         editor.innerHTML = '<p class="hint">' + safe(area.name) + ' provient de votre ancien profil. ' +
-          '<button type="button" class="link" data-identify>Identifier la commune pour ajouter un rayon</button></p>';
+          '<button type="button" class="link" data-identify>Identifier la commune pour ajouter un rayon</button></p>' + keepOnly;
         return;
       }
       const radii = Array.from(new Set([0,5,10,15,20,25,30,35,40,45,50,area.radiusKm])).sort((a,b) => a-b);
       editor.innerHTML = '<label class="geo-radius" for="commune-radius"><span>Autour de <strong>' +
         safe(geoLabel(area)) + '</strong></span><select id="commune-radius">' +
         radii.map(km => '<option value="' + safe(km) + '"' + (km === area.radiusKm ? ' selected' : '') + '>' +
-          (km ? km + ' km' : 'Commune seule') + '</option>').join('') + '</select></label>' +
-        (area.radiusKm ? '<p class="hint">Distance à vol d’oiseau entre les centres des communes.</p>' : '');
+          (km ? km + ' km' : 'Sans rayon (0 km)') + '</option>').join('') + '</select></label>' +
+        (area.radiusKm ? '<p class="hint">Distance à vol d’oiseau entre les centres des communes.</p>' : '') + keepOnly;
     }
     function drawPreview() {
       const focusedFilter = preview.contains(document.activeElement) && document.activeElement.matches('[data-preview-filter]');
@@ -221,6 +225,7 @@
       const selected = model.results[index];
       if (!selected) return;
       let area = model.areas.find(item => item.code === selected.code);
+      const alreadySelected = Boolean(area);
       if (!area) {
         const legacy = model.areas.find(item => !item.code && nameKey(item.name) === nameKey(selected.name));
         if (!legacy && model.areas.length >= maximum) {
@@ -236,7 +241,7 @@
       input.value = '';
       query('');
       model.expanded = false;
-      model.note = geoLabel(selected) + ' sélectionnée.';
+      model.note = geoLabel(selected) + (alreadySelected ? ' figure déjà dans votre périmètre.' : ' ajoutée au périmètre.');
       draw();
       input.focus();
     }
@@ -275,6 +280,18 @@
       if ('center' in button.dataset || 'editCenter' in button.dataset) {
         model.active = model.areas[Number(button.dataset.center ?? button.dataset.editCenter)]; drawAreas();
         editor.querySelector('select,button')?.focus();
+      } else if ('onlyCenter' in button.dataset) {
+        model.active = makeArea({...model.active, radiusKm: 0});
+        model.areas = [model.active];
+        model.exclusions?.clear();
+        model.filter = '';
+        model.open = true;
+        input.value = '';
+        query('');
+        model.note = 'Périmètre limité à ' + model.active.name + '. Enregistrez le profil pour appliquer ce choix.';
+        onChange();
+        draw();
+        host.querySelector('[data-save-profile]').focus();
       } else if ('remove' in button.dataset) {
         const index = Number(button.dataset.remove);
         const [removed] = model.areas.splice(index, 1);

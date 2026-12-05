@@ -1241,6 +1241,7 @@ textarea:focus-visible { outline: 3px solid #ae642e; outline-offset: 3px; }
 [data-geo-toggle]:not(:empty) { margin: -4px 0 12px; }
 .geo-radius { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px; }
 .geo-radius select { width: auto; }
+[data-only-center], [data-save-profile] { margin-top: 8px; }
 .geo-preview { margin-top: 12px; }
 .geo-preview summary { cursor: pointer; color: var(--green); font-weight: 650; }
 .geo-group { margin: 12px 0; border-block: 1px solid var(--line); padding: 10px 0; }

@@ -28,7 +28,7 @@ Par défaut, le service écoute sur [127.0.0.1:8766](http://127.0.0.1:8766/). Ga
 
 ## Faire sa première recherche
 
-1. Dans **Réglages**, cherchez une commune par nom, code postal ou code INSEE. Ajoutez-la seule ou avec un rayon de 0 à 50 km. Vous pouvez combiner des rayons et exclure des communes individuellement. La distance relie les centres communaux. [Référentiel géographique](radar/data/README.md)
+1. Dans **Réglages**, cherchez une commune par nom, code postal ou code INSEE. Vous pouvez ajouter plusieurs communes, combiner leurs rayons et exclure des voisines. Pour remplacer toute la sélection par une seule commune, choisissez son nom, cliquez sur **Garder uniquement** puis sur **Enregistrer ces réglages**. Le rayon se mesure entre les centres communaux. [Référentiel géographique](radar/data/README.md)
 2. Enregistrez le budget, le type de logement et vos exigences. Le nombre de pièces principales et le nombre de chambres se règlent séparément. Pour un bureau fermé en plus d’une chambre, vérifiez l’agencement sur la fiche.
 3. Depuis la **Veille**, lancez une recherche. Les lecteurs interrogent les catalogues configurés pour votre sélection. Pour une offre réservée à la consultation manuelle, ouvrez le site puis utilisez **Ajouter une annonce**. Une saisie personnelle garde sa provenance. Vous pouvez joindre une photo locale si vous détenez les droits ou l’autorisation. Le navigateur la réduit en JPEG, puis le service retire les métadonnées avant stockage.
 4. Consultez le **Journal** pour voir les échecs ou les accès restreints. Une nouvelle recherche permet de vérifier de nouveau les sources. La disponibilité finale se confirme auprès du bailleur.

@@ -25,6 +25,62 @@ function serviceUrl(server) {
   });
 }
 
+async function saveProfile(page, buttonName) {
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url().endsWith('/api/settings') && r.request().method() === 'PUT'),
+    page.getByRole('button', {name: buttonName, exact: true}).click(),
+  ]);
+  assert.equal(response.status(), 200);
+  return response.json();
+}
+
+async function narrowGeography(page, url) {
+  const settingsUrl = url + 'api/settings';
+  // 25 centers, three overlapping radii, one excluded town: 31 covered towns.
+  const centers = [
+    {code: '83090', radiusKm: 10}, {code: '83123', radiusKm: 5}, {code: '83126', radiusKm: 5},
+    ...['83071', '83019', '83047', '83034', '83091', '83070', '83130', '83054', '83043',
+      '83098', '83062', '83132', '83100', '83049', '83033', '83152', '83144', '83092',
+      '83067', '83131', '83079', '83069'].map(code => ({code})),
+  ];
+  const seed = await page.request.put(settingsUrl, {data: {
+    geoAreas: centers, excludedCommuneCodes: ['83009'], budgetMax: 925,
+  }});
+  assert.equal(seed.status(), 200);
+  assert.equal((await seed.json()).communes.length, 31);
+
+  await page.goto(url + '#reglages');
+  await page.getByRole('combobox', {name: 'Ajouter une commune'}).fill('Hyères');
+  await page.getByRole('option', {name: /Hyères.*83069/}).click();
+  await page.getByText(/^31 communes couvertes · 1 exclue$/).waitFor();
+  await page.getByRole('button', {name: 'Garder uniquement Hyères', exact: true}).click();
+  await page.getByText('1 commune couverte', {exact: true}).waitFor();
+  assert.equal((await (await page.request.get(settingsUrl)).json()).communes.length, 31);
+
+  // The committed profile must be visible even when the subsequent state refresh is slow.
+  let releaseRefresh;
+  const gate = new Promise(resolve => { releaseRefresh = resolve; });
+  await page.route(url + 'api/state', async route => { await gate; await route.continue(); }, {times: 1});
+  try {
+    const saved = await saveProfile(page, 'Enregistrer ces réglages');
+    assert.deepEqual(saved.communes, ['Hyères']);
+    await page.locator('#rail-area').filter({hasText: /^Hyères$/}).waitFor();
+  } finally {
+    releaseRefresh();
+  }
+  await page.getByRole('button', {name: 'Enregistrer mon profil', exact: true}).waitFor();
+  await page.reload();
+  await page.getByText('1 commune couverte', {exact: true}).waitFor();
+  assert.equal(await page.locator('#rail-area').textContent(), 'Hyères');
+  assert.equal(await page.locator('#commune-radius').inputValue(), '0');
+  assert.equal(await page.getByLabel('Plafond exploratoire (€)').inputValue(), '925');
+  const persisted = await (await page.request.get(settingsUrl)).json();
+  assert.deepEqual(persisted.geoAreas.map(a => [a.code, a.radiusKm]), [['83069', 0]]);
+  assert.deepEqual(persisted.excludedCommuneCodes, []);
+  assert.deepEqual(persisted.communes, ['Hyères']);
+  assert.equal(persisted.budgetMax, 925);
+}
+
 async function journey(browser, url) {
   const page = await browser.newPage({viewport: {width: 1280, height: 900}, locale: 'fr-FR'});
   const problems = [];
@@ -39,15 +95,12 @@ async function journey(browser, url) {
     return route.abort();
   });
 
-  await page.goto(url + '#reglages');
+  await narrowGeography(page, url);
   await page.getByRole('combobox', {name: 'Ajouter une commune'}).fill('35238');
   await page.getByRole('option', {name: /Rennes.*35238/}).click();
   await page.locator('#commune-radius').selectOption('5');
-  const response = page.waitForResponse(r => r.url().endsWith('/api/settings') && r.request().method() === 'PUT');
-  await page.getByRole('button', {name: 'Enregistrer mon profil'}).click();
-  const saved = await response;
-  assert.equal(saved.status(), 200);
-  assert.deepEqual((await saved.json()).geoAreas.map(a => [a.code, a.radiusKm]), [['35238', 5]]);
+  const saved = await saveProfile(page, 'Enregistrer mon profil');
+  assert.deepEqual(saved.geoAreas.map(a => [a.code, a.radiusKm]), [['83069', 0], ['35238', 5]]);
 
   await page.goto(url + '#veille');
   await page.locator('[data-manual-open]').first().click();
@@ -92,7 +145,7 @@ async function main() {
     const url = await serviceUrl(server);
     browser = await chromium.launch();
     await journey(browser, url);
-    console.log('Parcours Chromium validé : rayon, import, visite persistée et carte mobile.');
+    console.log('Parcours Chromium validé : réduction de 31 communes à Hyères, ajout avec rayon, import, visite persistée et carte mobile.');
   } finally {
     try {
       if (browser) await browser.close();

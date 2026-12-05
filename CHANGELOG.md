@@ -1,5 +1,9 @@
 # Historique des versions
 
+## À paraître
+
+- Dans les réglages, **Garder uniquement** remplace tous les points de départ et leurs rayons par une seule commune. Le profil confirmé s’affiche dès l’enregistrement, y compris si le tableau de bord met plus de temps à se recharger.
+
 ## 1.7.1 · 4 décembre 2026
 
 - La commande d’installation du README suit la branche stable `main`. Les archives et les tags permettent d’installer une version précise.

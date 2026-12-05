@@ -999,9 +999,9 @@ function mapPage() {
     '<p>Sélectionnez une commune dans le référentiel pour afficher sa position et ses voisines.</p>' +
     '<a class="primary" href="#reglages">Configurer mon périmètre</a></section>';
   const anchor = anchors.find(a => a.code === ui.mapCenter) || anchors[0];
-  return title + '<section class="panel atlas-panel"><div class="panel-head"><label class="form-field"><span>Point de départ</span>' +
+  return title + '<section class="panel atlas-panel"><div class="panel-head"><label class="form-field"><span>Centre affiché sur la carte</span>' +
     '<select id="atlas-center">' + options(anchors.map(a => [a.code, a.name + ' (' + a.department + ')']), anchor.code) + '</select></label>' +
-    '<div class="map-radius-label">' + (anchor.radiusKm ? safe(anchor.radiusKm) + ' km de rayon' : 'Commune seule') +
+    '<div class="map-radius-label">' + (anchor.radiusKm ? safe(anchor.radiusKm) + ' km de rayon' : 'Sans rayon (0 km)') +
     '<a class="link" href="#reglages">Modifier le périmètre</a></div></div><div id="atlas-map"></div></section>';
 }
 function mountAtlas() {
@@ -1411,7 +1411,8 @@ function settings() {
     '">' + options(choices, c[id] ?? '') + '</select></label>';
   return header('Paramètres de recherche', 'Mon profil', 'Choisissez les communes à explorer et les critères de classement de vos annonces.') +
     networkHelp(latestRuns()[0]) +
-    '<form id="settings-form" class="panel"><div class="form-section first-section"><h2>Communes suivies</h2>' +
+    '<form id="settings-form" class="panel"' + (ui.pendingSettings ? ' inert aria-busy="true"' : '') +
+    '><div class="form-section first-section"><h2>Communes suivies</h2>' +
     '<div id="geo-picker"></div></div>' +
     '<div class="form-section"><h2>Budget mensuel</h2><p class="desc">Indiquez les montants charges comprises, stationnement inclus.</p>' +
     '<div class="form-grid">' + numberField('budgetTarget', 'Budget cible (€)', d.budgetTarget, 1, 'max="20000" required') +
@@ -1506,7 +1507,7 @@ async function saveSettings() {
   ui.message = '';
   render();
   try {
-    await api('/api/settings', 'PUT', {
+    const saved = await api('/api/settings', 'PUT', {
       budgetTarget: target,
       budgetMax: max,
       ...(!Array.isArray(ui.data.settings.geoAreas) && d.geography.areas.every(area => !area.code)
@@ -1515,17 +1516,22 @@ async function saveSettings() {
       ...(d.geography.exclusions ? {excludedCommuneCodes: [...d.geography.exclusions]} : {}),
       criteria,
     });
+    ui.searchRevision++;
+    ui.data.settings = saved;
     ui.settingsDraft = null;
-    ui.message = 'Profil enregistré.';
+    const towns = saved.communes;
+    const scope = towns.length > 1 ? towns.length + ' communes suivies' : towns[0] || 'Aucune commune suivie';
+    ui.message = 'Profil enregistré · ' + scope + '.';
     announce(ui.message);
-    await refresh();
   } catch (error) {
     ui.loginRequired = error.status === 401;
     ui.error = 'Enregistrement impossible. ' + errorMessage(error);
+    return;
   } finally {
     ui.pendingSettings = false;
     render();
   }
+  await refresh();
 }
 function matchDetail(match) {
   if (!match) return '';
